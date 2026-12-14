@@ -1,4 +1,5 @@
-add_executable(link2midi-tests catch-main.cpp options-test.cpp clock-scheduler-test.cpp)
+add_executable(link2midi-tests
+    catch-main.cpp clock-scheduler-test.cpp copies-test.cpp options-test.cpp)
 target_include_directories(link2midi-tests SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/external/link/third_party/catch)
 target_compile_definitions(link2midi-tests PRIVATE
