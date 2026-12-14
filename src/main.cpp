@@ -1,302 +1,264 @@
 // link2midi: an Ableton Link peer that drives MIDI beat clock on macOS
-// (CoreMIDI).
-//
-//   link2midi --list                     list MIDI destinations
-//   link2midi --dest "Digitakt" [...]    send clock to destinations whose name
-//   contains it link2midi --all                      send clock to every
-//   destination
-//
-// Options: --bpm, --quantum, --lookahead-ms, --offset-ms (defaults: struct
-// Options). Commands on stdin: Enter = play/stop, "+" / "-" = tempo +/- 1, a
-// number = tempo, "q" = quit.
+// (CoreMIDI). README.md describes the options and the commands on stdin.
+
+#include "clock-scheduler.hpp"
+#include "options.hpp"
 
 #include <ableton/Link.hpp>
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include <pthread.h>
 
-#include <algorithm>
-#include <atomic>
-#include <cctype>
+#include <array>
+#include <cassert>
 #include <chrono>
-#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <initializer_list>
+#include <exception>
+#include <expected>
+#include <format>
 #include <iostream>
+#include <print>
+#include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
-using std::chrono::microseconds;
-using std::chrono::milliseconds;
-
 namespace {
 
-constexpr int kPpqn =
-    24; // MIDI clocks per quarter note; one Link beat is one quarter note
-constexpr std::uint8_t kClock = 0xF8;
+using link2midi::ClockScheduler;
+using link2midi::Command;
+using link2midi::MidiEvent;
+using link2midi::MidiMessage;
+using link2midi::Options;
+using namespace std::chrono_literals;
+
+constexpr std::uint8_t kTimingClock = 0xF8;
 constexpr std::uint8_t kStart = 0xFA;
 constexpr std::uint8_t kStop = 0xFC;
+constexpr auto kWakeInterval = 1ms;
+constexpr std::size_t kNameCapacity = 256;
 
-struct Options {
-  double bpm = 120.0;
-  double quantum = 4.0;
-  microseconds lookahead{
-      20000}; // at 5 ms, clocks left up to 13 ms late when the thread stalled
-  microseconds offset{0}; // positive: send earlier, to compensate a slow device
-  std::vector<std::string> dests;
-  bool all = false;
-  bool list = false;
-};
+// A MIDI 1.0 system message as a Universal MIDI Packet word: message type 1,
+// group 0.
+std::uint32_t umpWord(std::uint8_t status) {
+  constexpr std::uint32_t kSystemMessage = 0x1000'0000;
+  constexpr int kStatusShift = 16;
+  return kSystemMessage | (std::uint32_t{status} << kStatusShift);
+}
 
 std::string displayName(MIDIEndpointRef endpoint) {
   CFStringRef name = nullptr;
-  char buf[256] = "?";
-  if (MIDIObjectGetStringProperty(endpoint, kMIDIPropertyDisplayName, &name) ==
-          noErr &&
-      name) {
-    CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8);
-    CFRelease(name);
+  if (MIDIObjectGetStringProperty(endpoint, kMIDIPropertyDisplayName, &name) !=
+          noErr ||
+      name == nullptr) {
+    return "?";
   }
-  return buf;
-}
-
-bool containsNoCase(std::string haystack, std::string needle) {
-  const auto lower = [](std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-    return s;
-  };
-  return lower(std::move(haystack)).find(lower(std::move(needle))) !=
-         std::string::npos;
+  std::array<char, kNameCapacity> buffer{};
+  const Boolean copied = CFStringGetCString(name, buffer.data(), buffer.size(),
+                                            kCFStringEncodingUTF8);
+  CFRelease(name);
+  return copied != 0 ? std::string{buffer.data()} : std::string{"?"};
 }
 
 class MidiOut {
 public:
-  MidiOut() {
-    MIDIClientCreate(CFSTR("link2midi"), nullptr, nullptr, &mClient);
-    MIDIOutputPortCreate(mClient, CFSTR("clock out"), &mPort);
+  static std::expected<MidiOut, std::string> create() {
+    MIDIClientRef client = 0;
+    if (const OSStatus status =
+            MIDIClientCreate(CFSTR("link2midi"), nullptr, nullptr, &client);
+        status != noErr) {
+      return std::unexpected(
+          std::format("MIDIClientCreate failed with OSStatus {}", status));
+    }
+    MIDIPortRef port = 0;
+    if (const OSStatus status =
+            MIDIOutputPortCreate(client, CFSTR("clock out"), &port);
+        status != noErr) {
+      return std::unexpected(
+          std::format("MIDIOutputPortCreate failed with OSStatus {}", status));
+    }
+    return MidiOut{port};
   }
 
-  void add(MIDIEndpointRef dest) { mDests.push_back(dest); }
-  bool empty() const { return mDests.empty(); }
+  void add(MIDIEndpointRef destination) {
+    m_destinations.push_back(destination);
+  }
 
-  // Sends MIDI 1.0 status bytes as UMP words (message type 1, group 0), all
-  // with one timestamp. CoreMIDI holds events with a future timestamp and
-  // delivers them on time.
-  void send(std::initializer_list<std::uint8_t> statusBytes,
-            MIDITimeStamp when) const {
-    std::uint32_t words[4];
-    std::uint32_t count = 0;
-    for (const auto status : statusBytes) {
-      words[count++] = 0x10000000u | (std::uint32_t{status} << 16);
-    }
-    MIDIEventList list;
-    auto *packet = MIDIEventListInit(&list, kMIDIProtocol_1_0);
-    MIDIEventListAdd(&list, sizeof list, packet, when, count, words);
-    for (const auto dest : mDests) {
-      MIDISendEventList(mPort, dest, &list);
+  [[nodiscard]] bool empty() const { return m_destinations.empty(); }
+
+  void send(const MidiEvent &event, const ableton::Link::Clock &clock) const {
+    const MIDITimeStamp when = clock.microsToTicks(event.time);
+    switch (event.message) {
+    case MidiMessage::Clock:
+      sendWords(std::array{umpWord(kTimingClock)}, when);
+      return;
+    case MidiMessage::StartAndClock:
+      // A receiver counts the first clock after Start as the first of the song.
+      sendWords(std::array{umpWord(kStart), umpWord(kTimingClock)}, when);
+      return;
+    case MidiMessage::Stop:
+      sendWords(std::array{umpWord(kStop)}, when);
+      return;
     }
   }
 
 private:
-  MIDIClientRef mClient = 0;
-  MIDIPortRef mPort = 0;
-  std::vector<MIDIEndpointRef> mDests;
+  explicit MidiOut(MIDIPortRef port) : m_port{port} {}
+
+  void sendWords(std::span<const std::uint32_t> words,
+                 MIDITimeStamp when) const {
+    MIDIEventList list{
+        .protocol = kMIDIProtocol_1_0, .numPackets = 0, .packet = {}};
+    MIDIEventPacket *const first = MIDIEventListInit(&list, kMIDIProtocol_1_0);
+    [[maybe_unused]] const MIDIEventPacket *const added = MIDIEventListAdd(
+        &list, sizeof list, first, when, words.size(), words.data());
+    assert(added != nullptr && "one MIDIEventList holds the words of an event");
+    for (const auto destination : m_destinations) {
+      // A destination that went away rejects the list; the others still get it.
+      static_cast<void>(MIDISendEventList(m_port, destination, &list));
+    }
+  }
+
+  MIDIPortRef m_port;
+  std::vector<MIDIEndpointRef> m_destinations;
 };
 
-std::int64_t ceilToMultiple(std::int64_t k, std::int64_t m) {
-  const auto r = ((k % m) + m) % m;
-  return r == 0 ? k : k + (m - r);
-}
-
-// Sends one MIDI clock per 1/24 Link beat, Start on a bar line and Stop, until
-// `running` clears.
-void runClock(ableton::Link &link, const MidiOut &out, const Options &opt,
-              const std::atomic<bool> &running) {
-  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+void runClock(const ableton::Link &link, const MidiOut &out,
+              ClockScheduler &scheduler, const std::stop_token &stop) {
+  // On failure the thread keeps its default priority, and the lookahead
+  // absorbs the later wake-ups.
+  static_cast<void>(
+      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0));
   const auto clock = link.clock();
-  const double q = opt.quantum;
-  const auto ticksPerBar = static_cast<std::int64_t>(std::llround(q * kPpqn));
-  const auto stamp = [&](microseconds t) {
-    return MIDITimeStamp{clock.microsToTicks(t)};
-  };
-
-  bool synced = false;
-  std::int64_t next = 0; // next tick to schedule
-  bool playing = false;  // Start sent, Stop not sent yet
-  bool armed = false;    // Start waits for startTick
-  std::int64_t startTick = 0;
-
-  while (running) {
+  while (!stop.stop_requested()) {
     const auto now = clock.micros();
     const auto session = link.captureAppSessionState();
-    const auto horizon = now + opt.lookahead;
-    const double beatNow = session.beatAtTime(now + opt.offset, q);
-    const double beatHorizon = session.beatAtTime(horizon + opt.offset, q);
-
-    // The timeline jumps when this peer joins a session or a peer forces the
-    // beat.
-    const double lead = static_cast<double>(next) / kPpqn - beatNow;
-    if (!synced || lead < -0.25 || lead > beatHorizon - beatNow + 0.25) {
-      next = static_cast<std::int64_t>(std::floor(beatNow * kPpqn)) + 1;
-      armed = false;
-      if (playing) {
-        out.send({kStop}, stamp(now));
-        playing = false;
-      }
-      synced = true;
+    for (const auto &event : scheduler.advance(session, now)) {
+      out.send(event, clock);
     }
-
-    if (session.isPlaying() && !playing && !armed) {
-      const double startBeat =
-          session.beatAtTime(session.timeForIsPlaying(), q);
-      startTick = ceilToMultiple(
-          static_cast<std::int64_t>(std::ceil(startBeat * kPpqn - 1e-3)),
-          ticksPerBar);
-      startTick = std::max(startTick, ceilToMultiple(next, ticksPerBar));
-      armed = true;
-    }
-    if (!session.isPlaying()) {
-      armed = false;
-      if (playing) {
-        out.send({kStop},
-                 stamp(std::max(session.timeForIsPlaying() - opt.offset, now)));
-        playing = false;
-      }
-    }
-
-    for (;;) {
-      const auto sendTime =
-          session.timeAtBeat(static_cast<double>(next) / kPpqn, q) - opt.offset;
-      if (sendTime > horizon) {
-        break;
-      }
-      const auto when = stamp(std::max(sendTime, now));
-      if (armed && next == startTick) {
-        out.send({kStart, kClock},
-                 when); // the receiver counts its first clock here
-        playing = true;
-        armed = false;
-      } else {
-        out.send({kClock}, when);
-      }
-      ++next;
-    }
-
-    std::this_thread::sleep_for(milliseconds(1));
+    std::this_thread::sleep_for(kWakeInterval);
   }
-
-  if (playing) {
-    out.send({kStop}, 0);
+  if (const auto stopEvent = scheduler.finish(clock.micros())) {
+    out.send(*stopEvent, clock);
   }
 }
 
-Options parseOptions(int argc, char **argv) {
-  Options opt;
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    const auto value = [&]() -> std::string {
-      if (i + 1 >= argc) {
-        std::fprintf(stderr, "missing value after %s\n", arg.c_str());
-        std::exit(2);
-      }
-      return argv[++i];
-    };
-    if (arg == "--list")
-      opt.list = true;
-    else if (arg == "--all")
-      opt.all = true;
-    else if (arg == "--dest")
-      opt.dests.push_back(value());
-    else if (arg == "--bpm")
-      opt.bpm = std::atof(value().c_str());
-    else if (arg == "--quantum")
-      opt.quantum = std::atof(value().c_str());
-    else if (arg == "--lookahead-ms")
-      opt.lookahead =
-          microseconds{std::llround(std::atof(value().c_str()) * 1000)};
-    else if (arg == "--offset-ms")
-      opt.offset =
-          microseconds{std::llround(std::atof(value().c_str()) * 1000)};
-    else {
-      std::fprintf(stderr, "unknown option %s\n", arg.c_str());
-      std::exit(2);
+void handleCommand(ableton::Link &link, std::string_view line, double quantum) {
+  auto session = link.captureAppSessionState();
+  const auto now = link.clock().micros();
+  if (line.empty()) {
+    if (session.isPlaying()) {
+      session.setIsPlaying(false, now);
+    } else {
+      link2midi::startOnNextBar(session, now, quantum);
+    }
+  } else if (line == "+" || line == "-") {
+    session.setTempo(session.tempo() + (line == "+" ? 1.0 : -1.0), now);
+  } else if (const auto bpm = link2midi::parseTempo(line); bpm.has_value()) {
+    session.setTempo(*bpm, now);
+  } else {
+    std::println(stderr, "{}", bpm.error());
+    return;
+  }
+  link.commitAppSessionState(session);
+}
+
+std::expected<MidiOut, std::string> selectDestinations(const Options &options) {
+  auto out = MidiOut::create();
+  if (!out) {
+    return out;
+  }
+  for (ItemCount index = 0; index < MIDIGetNumberOfDestinations(); ++index) {
+    const MIDIEndpointRef destination = MIDIGetDestination(index);
+    const std::string name = displayName(destination);
+    const bool chosen = options.selects(name);
+    if (options.command() == Command::List || chosen) {
+      std::println("{} {}", chosen ? "->" : "  ", name);
+    }
+    if (chosen) {
+      out->add(destination);
     }
   }
-  return opt;
+  return out;
 }
+
+int run(const Options &options) {
+  auto out = selectDestinations(options);
+  if (!out) {
+    std::println(stderr, "{}", out.error());
+    return 1;
+  }
+  if (options.command() == Command::List) {
+    return 0;
+  }
+  if (out->empty()) {
+    std::println(stderr,
+                 "no MIDI destination selected: use --dest NAME or --all");
+    return 1;
+  }
+
+  ableton::Link link{options.bpm()};
+  link.enableStartStopSync(true);
+  link.setNumPeersCallback(
+      [](std::size_t peers) { std::println("peers: {}", peers); });
+  link.setTempoCallback(
+      [](double bpm) { std::println("tempo: {:.2f} BPM", bpm); });
+  link.setStartStopCallback([](bool playing) {
+    std::println("{}", playing ? "playing" : "stopped");
+  });
+  link.enable(true);
+
+  ClockScheduler scheduler{options.timing()};
+  std::jthread clockThread{[&](const std::stop_token &stop) {
+    runClock(link, *out, scheduler, stop);
+  }};
+  std::string line;
+  while (std::getline(std::cin, line) && line != "q") {
+    handleCommand(link, line, options.timing().quantum());
+  }
+  clockThread.request_stop();
+  clockThread.join();
+  return 0;
+}
+
+// Prints a failure to stderr through the C library, which throws nothing. what
+// comes from std::exception::what(), a NUL-terminated string.
+#pragma clang unsafe_buffer_usage begin
+void reportFailure(const char *what) {
+  static_cast<void>(std::fputs("link2midi: ", stderr));
+  static_cast<void>(std::fputs(what, stderr));
+  static_cast<void>(std::fputs("\n", stderr));
+}
+#pragma clang unsafe_buffer_usage end
 
 } // namespace
 
 int main(int argc, char **argv) {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  const Options opt = parseOptions(argc, argv);
-
-  MidiOut out;
-  for (ItemCount i = 0; i < MIDIGetNumberOfDestinations(); ++i) {
-    const auto dest = MIDIGetDestination(i);
-    const auto name = displayName(dest);
-    const bool chosen =
-        opt.all || std::any_of(opt.dests.begin(), opt.dests.end(),
-                               [&](const std::string &d) {
-                                 return containsNoCase(name, d);
-                               });
-    if (opt.list || chosen)
-      std::printf("%s %s\n", chosen ? "->" : "  ", name.c_str());
-    if (chosen)
-      out.add(dest);
-  }
-  if (opt.list)
-    return 0;
-  if (out.empty()) {
-    std::fprintf(stderr,
-                 "no MIDI destination selected: use --dest NAME or --all\n");
-    return 1;
-  }
-
-  ableton::Link link(opt.bpm);
-  link.enableStartStopSync(true);
-  link.setNumPeersCallback(
-      [](std::size_t n) { std::printf("peers: %zu\n", n); });
-  link.setTempoCallback(
-      [](double bpm) { std::printf("tempo: %.2f BPM\n", bpm); });
-  link.setStartStopCallback(
-      [](bool on) { std::printf("%s\n", on ? "playing" : "stopped"); });
-  link.enable(true);
-
-  std::atomic<bool> running{true};
-  std::thread clockThread([&] { runClock(link, out, opt, running); });
-
-  const double q = opt.quantum;
-  std::string line;
-  while (std::getline(std::cin, line) && line != "q") {
-    auto session = link.captureAppSessionState();
-    const auto now = link.clock().micros();
-    if (line.empty()) {
-      if (session.isPlaying()) {
-        session.setIsPlaying(false, now);
-      } else {
-        // sync.scd hard-codes these 300 ms to find the same bar.
-        const double bar =
-            std::ceil(session.beatAtTime(now + milliseconds(300), q) / q) * q;
-        session.setIsPlaying(true, session.timeAtBeat(bar, q));
-      }
-    } else if (line == "+" || line == "-") {
-      session.setTempo(session.tempo() + (line == "+" ? 1.0 : -1.0), now);
-    } else {
-      char *end = nullptr;
-      const double bpm = std::strtod(line.c_str(), &end);
-      if (end == line.c_str())
-        continue;
-      session.setTempo(bpm, now);
+  try {
+    // Line buffering lets a pipe read each line at once. On failure stdout
+    // keeps its buffering, and the lines arrive later.
+    static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
+    // argv holds argc strings: the bounds come from the C runtime.
+#pragma clang unsafe_buffer_usage begin
+    const std::span<char *> arguments{argv, static_cast<std::size_t>(argc)};
+#pragma clang unsafe_buffer_usage end
+    const std::vector<std::string_view> words{arguments.begin() + 1,
+                                              arguments.end()};
+    const auto options = Options::parse(words);
+    if (!options) {
+      std::println(stderr, "{}", options.error());
+      return 2;
     }
-    link.commitAppSessionState(session);
+    return run(*options);
+  } catch (const std::exception &error) {
+    reportFailure(error.what());
+  } catch (...) {
+    reportFailure("an exception of unknown type");
   }
-
-  running = false;
-  clockThread.join();
-  return 0;
+  return 1;
 }

@@ -27,14 +27,22 @@ endif()
 
 enable_testing()
 
+add_library(link2midi-core STATIC
+    src/clock-scheduler.cpp src/clock-scheduler.hpp src/options.cpp src/options.hpp)
+target_include_directories(link2midi-core PUBLIC src)
+target_link_libraries(link2midi-core PUBLIC Ableton::Link)
+link2midi_checks(link2midi-core)
+
 add_executable(link2midi src/main.cpp)
 target_link_libraries(link2midi PRIVATE
-    Ableton::Link "-framework CoreMIDI" "-framework CoreFoundation")
+    link2midi-core "-framework CoreMIDI" "-framework CoreFoundation")
 link2midi_checks(link2midi)
 
 add_executable(clockprobe tools/clockprobe.cpp)
 target_link_libraries(clockprobe PRIVATE
-    Ableton::Link "-framework CoreMIDI" "-framework CoreFoundation")
+    link2midi-core "-framework CoreMIDI" "-framework CoreFoundation")
 link2midi_checks(clockprobe)
+
+add_subdirectory(tests)
 
 link2midi_lint_sclang(examples/sync.scd tools/linkclock-test.scd)

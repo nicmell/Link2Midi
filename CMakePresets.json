@@ -70,7 +70,8 @@
     },
     {
       "name": "gate",
-      "configurePreset": "gate"
+      "configurePreset": "gate",
+      "jobs": 4
     },
     {
       "name": "release",

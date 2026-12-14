@@ -1,0 +1,105 @@
+#pragma once
+
+#include <ableton/Link.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace link2midi {
+
+/// MIDI clocks per quarter note. One Link beat is one quarter note.
+inline constexpr int kClocksPerBeat = 24;
+
+/// The least time from a start request to the bar line where the transport
+/// starts.
+inline constexpr std::chrono::milliseconds kStartLead{300};
+
+/// The values of a ClockTiming before ClockTiming::create checks them.
+struct UncheckedTiming {
+  double quantum;
+  std::chrono::microseconds lookahead;
+  std::chrono::microseconds offset;
+};
+
+/// The quantum in beats, how far ahead events go to CoreMIDI, and how much
+/// earlier than the Link timeline they reach the devices.
+class ClockTiming {
+public:
+  [[nodiscard]] static std::expected<ClockTiming, std::string>
+  create(const UncheckedTiming &timing);
+
+  [[nodiscard]] double quantum() const { return m_timing.quantum; }
+  [[nodiscard]] std::int64_t clocksPerBar() const { return m_clocksPerBar; }
+  [[nodiscard]] std::chrono::microseconds lookahead() const {
+    return m_timing.lookahead;
+  }
+  [[nodiscard]] std::chrono::microseconds offset() const {
+    return m_timing.offset;
+  }
+
+private:
+  ClockTiming(const UncheckedTiming &timing, std::int64_t clocksPerBar)
+      : m_timing{timing}, m_clocksPerBar{clocksPerBar} {}
+
+  UncheckedTiming m_timing;
+  std::int64_t m_clocksPerBar;
+};
+
+/// A MIDI message that link2midi sends.
+enum class MidiMessage : std::uint8_t { Clock, StartAndClock, Stop };
+
+/// A MIDI message and the host time at which CoreMIDI delivers it.
+struct MidiEvent {
+  MidiMessage message;
+  std::chrono::microseconds time;
+};
+
+/// Turns the timeline and the transport of a Link session into MIDI clock,
+/// Start and Stop events.
+class ClockScheduler {
+public:
+  explicit ClockScheduler(const ClockTiming &timing) : m_timing{timing} {}
+
+  /// The events due before now plus the lookahead that no earlier call
+  /// returned, in time order.
+  [[nodiscard]] std::vector<MidiEvent>
+  advance(const ableton::Link::SessionState &session,
+          std::chrono::microseconds now);
+
+  /// The Stop at now that ends the playback of the device, if it plays.
+  [[nodiscard]] std::optional<MidiEvent> finish(std::chrono::microseconds now);
+
+private:
+  struct Stopped {};
+  struct Armed {
+    std::int64_t startClock;
+  };
+  struct Playing {};
+
+  [[nodiscard]] bool onGrid(const ableton::Link::SessionState &session,
+                            std::chrono::microseconds now,
+                            std::int64_t nextClock) const;
+  void followTransport(const ableton::Link::SessionState &session,
+                       std::chrono::microseconds now, std::int64_t nextClock,
+                       std::vector<MidiEvent> &events);
+  [[nodiscard]] std::int64_t
+  sendClocks(const ableton::Link::SessionState &session,
+             std::chrono::microseconds now, std::int64_t nextClock,
+             std::vector<MidiEvent> &events);
+
+  ClockTiming m_timing;
+  std::optional<std::int64_t> m_nextClock;
+  std::variant<Stopped, Armed, Playing> m_transport;
+};
+
+/// Starts the transport of the session on the first bar line at least
+/// kStartLead after now.
+void startOnNextBar(ableton::Link::SessionState &session,
+                    std::chrono::microseconds now, double quantum);
+
+} // namespace link2midi
