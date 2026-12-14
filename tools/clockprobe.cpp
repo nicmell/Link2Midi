@@ -1,213 +1,408 @@
 // clockprobe: a Link peer that measures how far incoming MIDI clocks and UDP
-// messages land from its own Link beat grid. Test tool for link2midi and
-// sclang's LinkClock.
+// messages land from its own Link beat grid. README.md describes its use.
 //
 //   clockprobe [seconds=30] [linkDelaySeconds=3]
-//
-// Creates the virtual MIDI destination "Link Probe" at once, enables Link after
-// the delay, listens for OSC on 127.0.0.1:57999 (/beat, /start) and prints
-// statistics.
+
+#include "clock-scheduler.hpp"
 
 #include <ableton/Link.hpp>
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <CoreMIDI/CoreMIDI.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <exception>
+#include <expected>
+#include <format>
+#include <limits>
+#include <memory>
 #include <mutex>
+#include <numeric>
+#include <print>
+#include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <thread>
 #include <vector>
 
-using std::chrono::microseconds;
-
 namespace {
 
-struct Series {
-  std::mutex mutex;
-  std::vector<double> values;
+using SessionState = ableton::Link::SessionState;
+using std::chrono::microseconds;
+using namespace std::chrono_literals;
 
-  void add(double x) {
-    std::lock_guard<std::mutex> lock(mutex);
-    values.push_back(x);
+constexpr double kQuantum = 4.0;
+constexpr double kInitialBpm = 100.0;
+constexpr double kMicrosecondsPerMinute = 60e6;
+constexpr double kClockBeats = 1.0 / link2midi::kClocksPerBeat;
+constexpr double kLateClockMicroseconds = 300.0;
+constexpr double kMedian = 0.5;
+constexpr double kPercentile99 = 0.99;
+constexpr auto kSettleTime = 2s;
+constexpr std::uint16_t kOscPort = 57999;
+constexpr int kReceiveTimeoutMicroseconds = 200'000;
+constexpr std::size_t kMaxDatagram = 512;
+
+constexpr std::uint32_t kSystemMessageType = 0x1;
+constexpr int kMessageTypeShift = 28;
+constexpr int kStatusShift = 16;
+constexpr std::uint32_t kStatusMask = 0xFF;
+constexpr std::uint32_t kTimingClock = 0xF8;
+constexpr std::uint32_t kStart = 0xFA;
+constexpr std::uint32_t kStop = 0xFC;
+
+class Series {
+public:
+  void add(double value) {
+    const std::scoped_lock lock{m_mutex};
+    m_values.push_back(value);
   }
 
-  void report(const char *name) {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (values.empty()) {
-      std::printf("%-28s n=0\n", name);
+  void report(std::string_view name) {
+    const std::scoped_lock lock{m_mutex};
+    if (m_values.empty()) {
+      std::println("{:<28} n=0", name);
       return;
     }
-    auto s = values;
-    std::sort(s.begin(), s.end());
-    double mean = 0;
-    for (const double x : s)
-      mean += x;
-    mean /= static_cast<double>(s.size());
-    double var = 0;
-    for (const double x : s)
-      var += (x - mean) * (x - mean);
-    var /= static_cast<double>(s.size());
-    const auto pct = [&](double p) {
-      return s[static_cast<std::size_t>(
-          std::lround(p * static_cast<double>(s.size() - 1)))];
+    auto sorted = m_values;
+    std::ranges::sort(sorted);
+    const auto count = static_cast<double>(sorted.size());
+    const double mean = std::reduce(sorted.begin(), sorted.end(), 0.0) / count;
+    double squares = 0.0;
+    for (const double value : sorted) {
+      squares += (value - mean) * (value - mean);
+    }
+    const auto percentile = [&](double fraction) {
+      return sorted[static_cast<std::size_t>(
+          std::lround(fraction * (count - 1.0)))];
     };
-    std::printf("%-28s n=%5zu mean=%8.1f sd=%7.1f min=%8.1f p50=%8.1f "
-                "p99=%8.1f max=%8.1f us\n",
-                name, s.size(), mean, std::sqrt(var), s.front(), pct(0.5),
-                pct(0.99), s.back());
+    std::println("{:<28} n={:5} mean={:8.1f} sd={:7.1f} min={:8.1f} "
+                 "p50={:8.1f} p99={:8.1f} max={:8.1f} us",
+                 name, sorted.size(), mean, std::sqrt(squares / count),
+                 sorted.front(), percentile(kMedian), percentile(kPercentile99),
+                 sorted.back());
   }
+
+private:
+  std::mutex m_mutex;
+  std::vector<double> m_values;
 };
 
-// Signed distance in microseconds from t to the nearest multiple of `grid`
-// beats.
-double gridError(const ableton::Link::SessionState &st, microseconds t,
-                 double grid, double q) {
-  const double units = st.beatAtTime(t, q) / grid;
-  return (units - std::round(units)) * grid * 60e6 / st.tempo();
+// The link comes last: it stops calling back before the rest goes away.
+struct Probe {
+  ableton::Link::Clock clock;
+  microseconds start = clock.micros();
+  std::atomic<std::int64_t> recordFrom{
+      std::numeric_limits<std::int64_t>::max()};
+  std::atomic<std::int64_t> clocks{0};
+  Series clockArrival;
+  Series clockStamp;
+  Series pingArrival;
+  ableton::Link link{kInitialBpm};
+};
+
+double secondsSince(const Probe &probe, microseconds time) {
+  return std::chrono::duration<double>{time - probe.start}.count();
 }
 
-// Signed distance in microseconds from t to the nearest bar line (phase 0).
-double barError(const ableton::Link::SessionState &st, microseconds t,
-                double q) {
-  double phase = st.phaseAtTime(t, q);
-  if (phase > q / 2)
-    phase -= q;
-  return phase * 60e6 / st.tempo();
+bool recording(const Probe &probe, microseconds time) {
+  return time.count() >= probe.recordFrom.load();
 }
+
+double microsecondsPerBeat(const SessionState &session) {
+  return kMicrosecondsPerMinute / session.tempo();
+}
+
+// Signed distance in microseconds from time to the nearest multiple of
+// gridBeats.
+double gridError(const SessionState &session, microseconds time,
+                 double gridBeats) {
+  const double units = session.beatAtTime(time, kQuantum) / gridBeats;
+  return (units - std::round(units)) * gridBeats * microsecondsPerBeat(session);
+}
+
+// Signed distance in microseconds from time to the nearest bar line.
+double barError(const SessionState &session, microseconds time) {
+  double phase = session.phaseAtTime(time, kQuantum);
+  if (phase > kQuantum / 2) {
+    phase -= kQuantum;
+  }
+  return phase * microsecondsPerBeat(session);
+}
+
+std::span<const UInt32> wordsOf(const MIDIEventPacket &packet) {
+  return std::span{packet.words}.first(packet.wordCount);
+}
+
+void onStatus(Probe &probe, std::uint32_t status, microseconds arrival,
+              const MIDIEventPacket &packet) {
+  const auto session = probe.link.captureAppSessionState();
+  if (status == kTimingClock) {
+    const double late = gridError(session, arrival, kClockBeats);
+    probe.clockArrival.add(late);
+    probe.clockStamp.add(gridError(
+        session, probe.clock.ticksToMicros(packet.timeStamp), kClockBeats));
+    probe.clocks += 1;
+    if (std::abs(late) > kLateClockMicroseconds) {
+      std::println("[{:6.2f}] MIDI clock {:+.1f} us off the grid",
+                   secondsSince(probe, arrival), late);
+    }
+  } else if (status == kStart || status == kStop) {
+    std::println("[{:6.2f}] MIDI {}: {:+.1f} us from the nearest bar line, "
+                 "tempo {:.2f}",
+                 secondsSince(probe, arrival),
+                 status == kStart ? "Start" : "Stop ",
+                 barError(session, arrival), session.tempo());
+  }
+}
+
+void onMidi(Probe &probe, const MIDIEventList &list) {
+  const auto arrival = probe.clock.micros();
+  if (!recording(probe, arrival)) {
+    return;
+  }
+  const MIDIEventPacket *packet = &list.packet[0];
+  for (UInt32 index = 0; index < list.numPackets; ++index) {
+    for (const UInt32 word : wordsOf(*packet)) {
+      if ((word >> kMessageTypeShift) == kSystemMessageType) {
+        onStatus(probe, (word >> kStatusShift) & kStatusMask, arrival, *packet);
+      }
+    }
+    packet = MIDIEventPacketNext(packet);
+  }
+}
+
+class UdpSocket {
+public:
+  UdpSocket() : m_descriptor{socket(AF_INET, SOCK_DGRAM, 0)} {}
+  UdpSocket(const UdpSocket &) = delete;
+  UdpSocket(UdpSocket &&) = delete;
+  UdpSocket &operator=(const UdpSocket &) = delete;
+  UdpSocket &operator=(UdpSocket &&) = delete;
+  // A failed close at exit leaves nothing to clean up.
+  ~UdpSocket() { static_cast<void>(close(m_descriptor)); }
+
+  [[nodiscard]] int descriptor() const { return m_descriptor; }
+
+private:
+  int m_descriptor;
+};
+
+std::expected<void, std::string> listen(const UdpSocket &socket) {
+  if (socket.descriptor() < 0) {
+    return std::unexpected(std::format("socket failed: {}",
+                                       std::generic_category().message(errno)));
+  }
+  const sockaddr_in address{.sin_len = sizeof(sockaddr_in),
+                            .sin_family = AF_INET,
+                            .sin_port = htons(kOscPort),
+                            .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+                            .sin_zero = {}};
+  // bind() takes every address family as a sockaddr.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  if (bind(socket.descriptor(), reinterpret_cast<const sockaddr *>(&address),
+           sizeof address) != 0) {
+    return std::unexpected(std::format("bind to port {} failed: {}", kOscPort,
+                                       std::generic_category().message(errno)));
+  }
+  const timeval timeout{.tv_sec = 0, .tv_usec = kReceiveTimeoutMicroseconds};
+  if (setsockopt(socket.descriptor(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                 sizeof timeout) != 0) {
+    return std::unexpected(std::format("SO_RCVTIMEO failed: {}",
+                                       std::generic_category().message(errno)));
+  }
+  return {};
+}
+
+void receiveOsc(Probe &probe, const std::stop_token &stop) {
+  const UdpSocket socket;
+  if (const auto listening = listen(socket); !listening) {
+    std::println(stderr, "{}", listening.error());
+    return;
+  }
+  std::array<char, kMaxDatagram> buffer{};
+  while (!stop.stop_requested()) {
+    const auto received =
+        recv(socket.descriptor(), buffer.data(), buffer.size(), 0);
+    if (received <= 0) {
+      continue;
+    }
+    const auto arrival = probe.clock.micros();
+    const std::string_view datagram{buffer.data(),
+                                    static_cast<std::size_t>(received)};
+    // An OSC message starts with its address, which a NUL ends.
+    const auto address = datagram.substr(0, datagram.find('\0'));
+    const auto session = probe.link.captureAppSessionState();
+    if (address == "/beat" && recording(probe, arrival)) {
+      probe.pingArrival.add(gridError(session, arrival, 1.0));
+    } else if (address == "/start") {
+      std::println("[{:6.2f}] sclang /start: {:+.1f} us from the nearest bar "
+                   "line",
+                   secondsSince(probe, arrival), barError(session, arrival));
+    }
+  }
+}
+
+std::expected<double, std::string> parseSeconds(std::string_view text) {
+  double seconds = 0.0;
+  const char *const end = std::to_address(text.end());
+  const auto [last, error] =
+      std::from_chars(std::to_address(text.begin()), end, seconds);
+  if (error != std::errc{} || last != end || !std::isfinite(seconds) ||
+      seconds < 0.0) {
+    return std::unexpected(std::format(
+        "the durations must be numbers of seconds from 0, not \"{}\"", text));
+  }
+  return seconds;
+}
+
+struct Durations {
+  double total = 30.0;
+  double linkDelay = 3.0;
+};
+
+std::expected<Durations, std::string>
+parseDurations(std::span<const std::string_view> arguments) {
+  Durations durations;
+  if (arguments.size() > 2) {
+    return std::unexpected(
+        std::string{"usage: clockprobe [seconds=30] [linkDelaySeconds=3]"});
+  }
+  if (!arguments.empty()) {
+    const auto total = parseSeconds(arguments.front());
+    if (!total) {
+      return std::unexpected(total.error());
+    }
+    durations.total = *total;
+  }
+  if (arguments.size() == 2) {
+    const auto linkDelay = parseSeconds(arguments.back());
+    if (!linkDelay) {
+      return std::unexpected(linkDelay.error());
+    }
+    durations.linkDelay = *linkDelay;
+  }
+  return durations;
+}
+
+void printTransport(Probe &probe) {
+  probe.link.setNumPeersCallback([&probe](std::size_t peers) {
+    std::println("[{:6.2f}] probe peers: {}",
+                 secondsSince(probe, probe.clock.micros()), peers);
+  });
+  probe.link.setTempoCallback([&probe](double bpm) {
+    std::println("[{:6.2f}] probe tempo: {:.2f} BPM",
+                 secondsSince(probe, probe.clock.micros()), bpm);
+  });
+  probe.link.setStartStopCallback([&probe](bool playing) {
+    std::println("[{:6.2f}] probe transport: {}",
+                 secondsSince(probe, probe.clock.micros()),
+                 playing ? "playing" : "stopped");
+  });
+}
+
+int run(const Durations &durations) {
+  Probe probe;
+  probe.link.enableStartStopSync(true);
+  printTransport(probe);
+
+  MIDIClientRef client = 0;
+  if (const OSStatus status =
+          MIDIClientCreate(CFSTR("clockprobe"), nullptr, nullptr, &client);
+      status != noErr) {
+    std::println(stderr, "MIDIClientCreate failed with OSStatus {}", status);
+    return 1;
+  }
+  MIDIEndpointRef destination = 0;
+  Probe *const probePointer = &probe;
+  // CoreMIDI declares the block nonblocking. The probe locks and prints in it,
+  // which delays only its own later packets.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wfunction-effects"
+  const OSStatus status = MIDIDestinationCreateWithProtocol(
+      client, CFSTR("Link Probe"), kMIDIProtocol_1_0, &destination,
+      ^(const MIDIEventList *list, void *) {
+        onMidi(*probePointer, *list);
+      });
+#pragma clang diagnostic pop
+  if (status != noErr) {
+    std::println(stderr,
+                 "MIDIDestinationCreateWithProtocol failed with OSStatus {}",
+                 status);
+    return 1;
+  }
+
+  {
+    const std::jthread udp{
+        [&probe](const std::stop_token &stop) { receiveOsc(probe, stop); }};
+    std::this_thread::sleep_for(
+        std::chrono::duration<double>{durations.linkDelay});
+    probe.link.enable(true);
+    std::println("[{:6.2f}] probe Link enabled",
+                 secondsSince(probe, probe.clock.micros()));
+    probe.recordFrom = (probe.clock.micros() + kSettleTime).count();
+    std::this_thread::sleep_for(
+        std::chrono::duration<double>{durations.total - durations.linkDelay});
+  }
+
+  // At exit the system removes the destination anyway.
+  static_cast<void>(MIDIEndpointDispose(destination));
+  std::println("MIDI clocks received: {}", probe.clocks.load());
+  probe.clockArrival.report("MIDI clock, arrival");
+  probe.clockStamp.report("MIDI clock, timestamp");
+  probe.pingArrival.report("sclang /beat, arrival");
+  return 0;
+}
+
+// Prints a failure to stderr through the C library, which throws nothing. what
+// comes from std::exception::what(), a NUL-terminated string.
+#pragma clang unsafe_buffer_usage begin
+void reportFailure(const char *what) {
+  static_cast<void>(std::fputs("clockprobe: ", stderr));
+  static_cast<void>(std::fputs(what, stderr));
+  static_cast<void>(std::fputs("\n", stderr));
+}
+#pragma clang unsafe_buffer_usage end
 
 } // namespace
 
 int main(int argc, char **argv) {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  const double seconds = argc > 1 ? std::atof(argv[1]) : 30.0;
-  const double linkDelay = argc > 2 ? std::atof(argv[2]) : 3.0;
-  const double q = 4.0;
-
-  ableton::Link link(100.0);
-  auto *pLink = &link;
-  const auto clock = link.clock();
-  const auto t0 = clock.micros();
-  const auto since = [t0](microseconds t) {
-    return static_cast<double>((t - t0).count()) / 1e6;
-  };
-
-  link.enableStartStopSync(true);
-  link.setNumPeersCallback([=](std::size_t n) {
-    std::printf("[%6.2f] probe peers: %zu\n", since(clock.micros()), n);
-  });
-  link.setTempoCallback([=](double bpm) {
-    std::printf("[%6.2f] probe tempo: %.2f BPM\n", since(clock.micros()), bpm);
-  });
-  link.setStartStopCallback([=](bool on) {
-    std::printf("[%6.2f] probe transport: %s\n", since(clock.micros()),
-                on ? "playing" : "stopped");
-  });
-
-  Series clockArrival, clockStamp, pingArrival;
-  auto *pClockArrival = &clockArrival;
-  auto *pClockStamp = &clockStamp;
-  std::atomic<long> clocks{0};
-  auto *pClocks = &clocks;
-  std::atomic<std::int64_t> recordFrom{INT64_MAX};
-  auto *pRecordFrom = &recordFrom;
-
-  MIDIClientRef client = 0;
-  MIDIClientCreate(CFSTR("clockprobe"), nullptr, nullptr, &client);
-  MIDIEndpointRef dest = 0;
-  const OSStatus err = MIDIDestinationCreateWithProtocol(
-      client, CFSTR("Link Probe"), kMIDIProtocol_1_0, &dest,
-      ^(const MIDIEventList *list, void *) {
-        const auto arrival = clock.micros();
-        if (arrival.count() < pRecordFrom->load())
-          return;
-        const auto st = pLink->captureAppSessionState();
-        const MIDIEventPacket *packet = &list->packet[0];
-        for (UInt32 i = 0; i < list->numPackets; ++i) {
-          for (UInt32 w = 0; w < packet->wordCount; ++w) {
-            const UInt32 word = packet->words[w];
-            if ((word >> 28) != 0x1)
-              continue;
-            const UInt32 status = (word >> 16) & 0xFF;
-            if (status == 0xF8) {
-              const double late = gridError(st, arrival, 1.0 / 24, q);
-              pClockArrival->add(late);
-              pClockStamp->add(gridError(
-                  st, clock.ticksToMicros(packet->timeStamp), 1.0 / 24, q));
-              ++*pClocks;
-              if (std::abs(late) > 300)
-                std::printf("[%6.2f] MIDI clock %+.1f us off the grid\n",
-                            since(arrival), late);
-            } else if (status == 0xFA || status == 0xFC) {
-              std::printf("[%6.2f] MIDI %s: %+.1f us from the nearest bar "
-                          "line, tempo %.2f\n",
-                          since(arrival), status == 0xFA ? "Start" : "Stop ",
-                          barError(st, arrival, q), st.tempo());
-            }
-          }
-          packet = MIDIEventPacketNext(packet);
-        }
-      });
-  if (err != noErr) {
-    std::fprintf(stderr, "MIDIDestinationCreateWithProtocol failed: %d\n",
-                 static_cast<int>(err));
-    return 1;
+  try {
+    // Line buffering lets a pipe read each line at once. On failure stdout
+    // keeps its buffering, and the lines arrive later.
+    static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
+    // argv holds argc strings: the bounds come from the C runtime.
+#pragma clang unsafe_buffer_usage begin
+    const std::span<char *> arguments{argv, static_cast<std::size_t>(argc)};
+#pragma clang unsafe_buffer_usage end
+    const std::vector<std::string_view> words{arguments.begin() + 1,
+                                              arguments.end()};
+    const auto durations = parseDurations(words);
+    if (!durations) {
+      std::println(stderr, "{}", durations.error());
+      return 2;
+    }
+    return run(*durations);
+  } catch (const std::exception &error) {
+    reportFailure(error.what());
+  } catch (...) {
+    reportFailure("an exception of unknown type");
   }
-
-  std::atomic<bool> running{true};
-  std::thread udp([&] {
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(57999);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) {
-      std::perror("bind 57999");
-      return;
-    }
-    timeval tv{0, 200000};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    char buf[512];
-    while (running) {
-      const auto n = recv(fd, buf, sizeof buf - 1, 0);
-      if (n <= 0)
-        continue;
-      const auto arrival = clock.micros();
-      buf[n] = 0;
-      const std::string address(buf); // an OSC message starts with its address
-      const auto st = link.captureAppSessionState();
-      if (address == "/beat" && arrival.count() >= recordFrom.load())
-        pingArrival.add(gridError(st, arrival, 1.0, q));
-      else if (address == "/start")
-        std::printf(
-            "[%6.2f] sclang /start: %+.1f us from the nearest bar line\n",
-            since(arrival), barError(st, arrival, q));
-    }
-    close(fd);
-  });
-
-  std::this_thread::sleep_for(std::chrono::duration<double>(linkDelay));
-  link.enable(true);
-  std::printf("[%6.2f] probe Link enabled\n", since(clock.micros()));
-  recordFrom = (clock.micros() + std::chrono::seconds(2)).count();
-  std::this_thread::sleep_for(
-      std::chrono::duration<double>(seconds - linkDelay));
-
-  running = false;
-  udp.join();
-  MIDIEndpointDispose(dest);
-  std::printf("MIDI clocks received: %ld\n", clocks.load());
-  clockArrival.report("MIDI clock, arrival");
-  clockStamp.report("MIDI clock, timestamp");
-  pingArrival.report("sclang /beat, arrival");
-  return 0;
+  return 1;
 }
