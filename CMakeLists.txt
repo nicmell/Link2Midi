@@ -1,8 +1,40 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.28)
+
 project(link2midi LANGUAGES CXX)
 
-set(LINK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/link" CACHE PATH "Ableton Link checkout (Link-4.1.1)")
-include(${LINK_DIR}/AbletonLinkConfig.cmake)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_executable(link2midi link2midi.cpp)
-target_link_libraries(link2midi PRIVATE Ableton::Link "-framework CoreMIDI" "-framework CoreFoundation")
+option(LINK2MIDI_LINT "Register the lints of each source file as tests" OFF)
+option(LINK2MIDI_GATE "Run clang-tidy in the build" OFF)
+set(LINK2MIDI_LLVM_BIN "" CACHE PATH "Folder of clang-format and clang-tidy from LLVM 22")
+include(cmake/Link2MidiChecks.cmake)
+
+if(PROJECT_IS_TOP_LEVEL AND EXISTS ${PROJECT_SOURCE_DIR}/.git)
+    execute_process(COMMAND git config core.hooksPath .githooks
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+endif()
+
+# AbletonLinkConfig.cmake sets CMAKE_CXX_STANDARD to 17 and the policies to CMake 3.16.
+block()
+    include(external/link/AbletonLinkConfig.cmake)
+endblock()
+
+if(LINK2MIDI_GATE)
+    set(CMAKE_CXX_CLANG_TIDY ${LINK2MIDI_CLANG_TIDY})
+endif()
+
+enable_testing()
+
+add_executable(link2midi src/main.cpp)
+target_link_libraries(link2midi PRIVATE
+    Ableton::Link "-framework CoreMIDI" "-framework CoreFoundation")
+link2midi_checks(link2midi)
+
+add_executable(clockprobe tools/clockprobe.cpp)
+target_link_libraries(clockprobe PRIVATE
+    Ableton::Link "-framework CoreMIDI" "-framework CoreFoundation")
+link2midi_checks(clockprobe)
+
+link2midi_lint_sclang(examples/sync.scd tools/linkclock-test.scd)
