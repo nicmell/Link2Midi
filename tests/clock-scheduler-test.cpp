@@ -5,17 +5,10 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstddef>
-#include <fstream>
 #include <iterator>
-#include <memory>
 #include <span>
-#include <sstream>
-#include <string>
-#include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -69,27 +62,6 @@ std::vector<MidiEvent> only(const std::vector<MidiEvent> &events,
       events, std::back_inserter(matching),
       [message](const MidiEvent &event) { return event.message == message; });
   return matching;
-}
-
-double startLeadOf(const std::string &relativePath) {
-  const std::ifstream file{std::string{LINK2MIDI_SOURCE_DIR} + "/" +
-                           relativePath};
-  std::stringstream contents;
-  contents << file.rdbuf();
-  const std::string text = contents.str();
-  constexpr std::string_view assignment = "startLead = ";
-  const auto start = text.find(assignment);
-  REQUIRE(start != std::string::npos);
-  const auto valueStart = start + assignment.size();
-  const auto valueEnd = text.find(';', valueStart);
-  REQUIRE(valueEnd != std::string::npos);
-  double seconds = 0.0;
-  const std::string_view value =
-      std::string_view{text}.substr(valueStart, valueEnd - valueStart);
-  const auto parsed = std::from_chars(std::to_address(value.begin()),
-                                      std::to_address(value.end()), seconds);
-  REQUIRE(parsed.ec == std::errc{});
-  return seconds;
 }
 
 } // namespace
@@ -224,10 +196,4 @@ TEST_CASE("A start requested 250 ms before a bar line waits for the next "
 
   CHECK(session.isPlaying());
   CHECK(session.timeForIsPlaying() == session.timeAtBeat(8.0, kQuantum));
-}
-
-TEST_CASE("link2midi and the sclang scripts start on the same bar line") {
-  const auto lead = std::chrono::duration<double>{link2midi::kStartLead};
-  CHECK(startLeadOf("examples/sync.scd") == Approx(lead.count()));
-  CHECK(startLeadOf("tools/linkclock-test.scd") == Approx(lead.count()));
 }

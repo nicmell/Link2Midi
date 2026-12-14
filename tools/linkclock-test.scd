@@ -1,7 +1,8 @@
 // Test script: sclang as a Link peer that reports to clockprobe over OSC/UDP.
 // Run: sclang tools/linkclock-test.scd
 (
-var probe = NetAddr("127.0.0.1", 57999);
+var probePort = 57999; // clockprobe's kOscPort
+var probe = NetAddr("127.0.0.1", probePort);
 var t0 = Main.elapsedTime;
 var log = { |msg| "[sclang %] %".format((Main.elapsedTime - t0).round(0.01), msg).postln };
 var startLead = 0.3; // link2midi's kStartLead, in seconds

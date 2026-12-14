@@ -30,8 +30,8 @@
 #include <format>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <numeric>
+#include <optional>
 #include <print>
 #include <span>
 #include <stop_token>
@@ -58,6 +58,8 @@ constexpr auto kSettleTime = 2s;
 constexpr std::uint16_t kOscPort = 57999;
 constexpr int kReceiveTimeoutMicroseconds = 200'000;
 constexpr std::size_t kMaxDatagram = 512;
+constexpr std::size_t kQueueCapacity = 4096;
+constexpr auto kDrainInterval = 1ms;
 
 constexpr std::uint32_t kSystemMessageType = 0x1;
 constexpr int kMessageTypeShift = 28;
@@ -67,15 +69,12 @@ constexpr std::uint32_t kTimingClock = 0xF8;
 constexpr std::uint32_t kStart = 0xFA;
 constexpr std::uint32_t kStop = 0xFC;
 
+// One thread adds to a Series, and report() runs after that thread ends.
 class Series {
 public:
-  void add(double value) {
-    const std::scoped_lock lock{m_mutex};
-    m_values.push_back(value);
-  }
+  void add(double value) { m_values.push_back(value); }
 
-  void report(std::string_view name) {
-    const std::scoped_lock lock{m_mutex};
+  void report(std::string_view name) const {
     if (m_values.empty()) {
       std::println("{:<28} n=0", name);
       return;
@@ -100,8 +99,44 @@ public:
   }
 
 private:
-  std::mutex m_mutex;
   std::vector<double> m_values;
+};
+
+// A MIDI system message as the receive block of CoreMIDI saw it.
+struct Received {
+  std::uint32_t status = 0;
+  microseconds arrival{};
+  MIDITimeStamp timeStamp = 0;
+};
+
+// A queue with one thread that pushes and one that pops, and no lock.
+class ReceivedQueue {
+public:
+  [[nodiscard]] bool push(const Received &item) {
+    const auto tail = m_tail.load(std::memory_order_relaxed);
+    const auto next = (tail + 1) % kQueueCapacity;
+    if (next == m_head.load(std::memory_order_acquire)) {
+      return false;
+    }
+    m_items[tail] = item;
+    m_tail.store(next, std::memory_order_release);
+    return true;
+  }
+
+  [[nodiscard]] std::optional<Received> pop() {
+    const auto head = m_head.load(std::memory_order_relaxed);
+    if (head == m_tail.load(std::memory_order_acquire)) {
+      return std::nullopt;
+    }
+    const Received item = m_items[head];
+    m_head.store((head + 1) % kQueueCapacity, std::memory_order_release);
+    return item;
+  }
+
+private:
+  std::array<Received, kQueueCapacity> m_items{};
+  std::atomic<std::size_t> m_head{0};
+  std::atomic<std::size_t> m_tail{0};
 };
 
 // The link comes last: it stops calling back before the rest goes away.
@@ -111,6 +146,8 @@ struct Probe {
   std::atomic<std::int64_t> recordFrom{
       std::numeric_limits<std::int64_t>::max()};
   std::atomic<std::int64_t> clocks{0};
+  std::atomic<std::int64_t> dropped{0};
+  ReceivedQueue received;
   Series clockArrival;
   Series clockStamp;
   Series pingArrival;
@@ -150,28 +187,28 @@ std::span<const UInt32> wordsOf(const MIDIEventPacket &packet) {
   return std::span{packet.words}.first(packet.wordCount);
 }
 
-void onStatus(Probe &probe, std::uint32_t status, microseconds arrival,
-              const MIDIEventPacket &packet) {
+void measure(Probe &probe, const Received &message) {
   const auto session = probe.link.captureAppSessionState();
-  if (status == kTimingClock) {
-    const double late = gridError(session, arrival, kClockBeats);
+  if (message.status == kTimingClock) {
+    const double late = gridError(session, message.arrival, kClockBeats);
     probe.clockArrival.add(late);
     probe.clockStamp.add(gridError(
-        session, probe.clock.ticksToMicros(packet.timeStamp), kClockBeats));
+        session, probe.clock.ticksToMicros(message.timeStamp), kClockBeats));
     probe.clocks += 1;
     if (std::abs(late) > kLateClockMicroseconds) {
       std::println("[{:6.2f}] MIDI clock {:+.1f} us off the grid",
-                   secondsSince(probe, arrival), late);
+                   secondsSince(probe, message.arrival), late);
     }
-  } else if (status == kStart || status == kStop) {
+  } else if (message.status == kStart || message.status == kStop) {
     std::println("[{:6.2f}] MIDI {}: {:+.1f} us from the nearest bar line, "
                  "tempo {:.2f}",
-                 secondsSince(probe, arrival),
-                 status == kStart ? "Start" : "Stop ",
-                 barError(session, arrival), session.tempo());
+                 secondsSince(probe, message.arrival),
+                 message.status == kStart ? "Start" : "Stop ",
+                 barError(session, message.arrival), session.tempo());
   }
 }
 
+// Runs in the receive block of CoreMIDI: it takes no lock and prints nothing.
 void onMidi(Probe &probe, const MIDIEventList &list) {
   const auto arrival = probe.clock.micros();
   if (!recording(probe, arrival)) {
@@ -180,11 +217,27 @@ void onMidi(Probe &probe, const MIDIEventList &list) {
   const MIDIEventPacket *packet = &list.packet[0];
   for (UInt32 index = 0; index < list.numPackets; ++index) {
     for (const UInt32 word : wordsOf(*packet)) {
-      if ((word >> kMessageTypeShift) == kSystemMessageType) {
-        onStatus(probe, (word >> kStatusShift) & kStatusMask, arrival, *packet);
+      if ((word >> kMessageTypeShift) == kSystemMessageType &&
+          !probe.received.push({.status = (word >> kStatusShift) & kStatusMask,
+                                .arrival = arrival,
+                                .timeStamp = packet->timeStamp})) {
+        probe.dropped += 1;
       }
     }
     packet = MIDIEventPacketNext(packet);
+  }
+}
+
+void measureMidi(Probe &probe, const std::stop_token &stop) {
+  for (;;) {
+    const bool stopping = stop.stop_requested();
+    while (const auto message = probe.received.pop()) {
+      measure(probe, *message);
+    }
+    if (stopping) {
+      return;
+    }
+    std::this_thread::sleep_for(kDrainInterval);
   }
 }
 
@@ -331,8 +384,9 @@ int run(const Durations &durations) {
   }
   MIDIEndpointRef destination = 0;
   Probe *const probePointer = &probe;
-  // CoreMIDI declares the block nonblocking. The probe locks and prints in it,
-  // which delays only its own later packets.
+  // CoreMIDI declares the block nonblocking. onMidi blocks nowhere, but it
+  // calls functions that the compiler cannot check, such as mach_absolute_time.
+  // One thread at a time calls the block, as ReceivedQueue needs.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wfunction-effects"
   const OSStatus status = MIDIDestinationCreateWithProtocol(
@@ -349,6 +403,8 @@ int run(const Durations &durations) {
   }
 
   {
+    const std::jthread midi{
+        [&probe](const std::stop_token &stop) { measureMidi(probe, stop); }};
     const std::jthread udp{
         [&probe](const std::stop_token &stop) { receiveOsc(probe, stop); }};
     std::this_thread::sleep_for(
@@ -359,11 +415,13 @@ int run(const Durations &durations) {
     probe.recordFrom = (probe.clock.micros() + kSettleTime).count();
     std::this_thread::sleep_for(
         std::chrono::duration<double>{durations.total - durations.linkDelay});
+    // At exit the system removes the destination anyway.
+    static_cast<void>(MIDIEndpointDispose(destination));
   }
 
-  // At exit the system removes the destination anyway.
-  static_cast<void>(MIDIEndpointDispose(destination));
   std::println("MIDI clocks received: {}", probe.clocks.load());
+  std::println("MIDI messages dropped by a full queue: {}",
+               probe.dropped.load());
   probe.clockArrival.report("MIDI clock, arrival");
   probe.clockStamp.report("MIDI clock, timestamp");
   probe.pingArrival.report("sclang /beat, arrival");
