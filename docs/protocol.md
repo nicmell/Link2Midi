@@ -8,9 +8,9 @@ describes the two protocols as Link 4.1.1 implements them. The source files that
 
 ## Link concepts
 
-A Link peer shares the tempo and the bar phase with the other peers of its session. A peer that
-turns on start/stop sync also shares the start/stop state. A peer does not share the position in a song, the meter, the
-notes or the latency of the devices.
+A Link peer shares the tempo and the bar phase with the other peers of its session, and the
+start/stop state if it turns on start/stop sync. It does not share the position in a song, the
+meter, the notes or the latency of the devices.
 
 - Peer and session. Each enabled `ableton::Link` object is a peer. The peers on the same local
   network find each other and form a session with no master. Any peer can change the tempo, and
@@ -34,8 +34,8 @@ notes or the latency of the devices.
   that was just enabled always founds a new session first, so it then joins the existing one and
   takes its tempo and phase.
 - Which tempo wins. A change of tempo makes a timeline with a higher `beatOrigin` than the one
-  before. A peer takes a new timeline of its session only with a higher `beatOrigin`. Thus the last
-  change wins.
+  before. A peer takes a new timeline of its session only if its `beatOrigin` is higher, so the
+  last change wins.
 - Start/stop. Start/stop sync is optional (`enableStartStopSync`). The state holds "playing or
   not", a beat and a timestamp, and the newest timestamp wins. A peer with the sync off still sends
   the start/stop state of its session to the others.
@@ -132,7 +132,7 @@ copy, a `SessionState` object that the program uses and drops in the same block 
 | Call | Thread | Purpose |
 |---|---|---|
 | `ableton::Link link(bpm)` | any | Makes the peer, disabled. Its timeline starts at beat 0 at the tempo `bpm`. |
-| `enable(true)` | any, not realtime | Starts the network. The peer founds a new session, then moves to an existing one. |
+| `enable(true)` | any, not realtime | Starts the network: founds a new session, then moves to the existing one, if any. |
 | `enableStartStopSync(true)` | any, realtime | Receives and sends the start/stop state. |
 | `numPeers()` | any, realtime | The number of other peers in the session. |
 | `setNumPeersCallback`, `setTempoCallback`, `setStartStopCallback` | the callback runs on a thread of Link | Notices of changes, for a user interface. |

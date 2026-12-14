@@ -6,7 +6,8 @@ docs/implementation.md covers the design, the measurements and the limits.
 
 ## Build and test
 
-- Clone with `--recurse-submodules`. After a plain clone, run `git submodule update --init --recursive`.
+- Clone with `--recurse-submodules`. After a plain clone, run
+  `git submodule update --init --recursive`.
 - `cmake --preset dev` configures `build/`, which clangd reads. Configure before the first edit of
   a session: clangd keeps a wrong command for a file that it opened before
   `build/compile_commands.json` existed.
@@ -28,6 +29,7 @@ docs/implementation.md covers the design, the measurements and the limits.
 - `src/options.*`: `Options::parse` and `parseTempo`.
 - `src/main.cpp`: CoreMIDI, the clock thread and the commands on stdin.
 - `tests/`: `link2midi-tests`, with Catch 2 from `external/link/third_party/catch`.
+  `copies-test.cpp` checks the constants that sclang copies from the C++ code.
 - `tools/`: `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools.
 - `examples/sync.scd`: sclang in the session of link2midi.
 - `external/link`: the Link submodule at the tag `Link-4.1.1`, with asio.
@@ -36,7 +38,9 @@ docs/implementation.md covers the design, the measurements and the limits.
 
 - Each target calls `link2midi_checks`. Each `.scd` file is in the list of `link2midi_lint_sclang`.
 - New logic of the clock goes into `ClockScheduler`, with a test that drives it through `advance`.
-- The `startLead` of the two `.scd` files copies `kStartLead`. A test reads both copies.
+- The `startLead` of the two `.scd` files copies `kStartLead`, and the `probePort` of
+  `linkclock-test.scd` copies `kOscPort` of clockprobe. A change to one copy goes to the others:
+  `tests/copies-test.cpp` fails until they agree.
 - The C++ references of the `project-setup` skill of nick-rules state the reason of each setting.
   README.md states the settings of this project. The `clean-code` skill holds the design rules.
 - A comment states a fact that the code cannot. Rationale goes in `docs/`.

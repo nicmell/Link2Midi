@@ -27,7 +27,7 @@ The rules:
   packet. When link2midi starts the transport itself (Enter), it picks the first bar line at least
   300 ms away, `kStartLead`. Every peer then gets the new state before the bar line.
 - Stop goes out at `timeForIsPlaying()`. If that time is past, Stop goes out at once.
-- The clock runs while the session is stopped. At Start, the device thus knows the tempo already.
+- The clock runs while the session is stopped, so the device knows the tempo when Start arrives.
 - A change of tempo needs no code: the next clocks follow the new timeline. The clocks that CoreMIDI
   already holds, at most 20 ms of them, keep the old tempo.
 - Every event goes to CoreMIDI with its exact time, 20 ms ahead (`--lookahead-ms`). `--offset-ms`
@@ -78,8 +78,8 @@ Each call of `advance` does three steps:
 3. It sends each clock whose time, less the offset, falls before now plus the lookahead.
 
 `ClockTiming::create` and `Options::parse` check the command line once, at the start. They refuse
-a quantum whose bar is not a whole number of clocks. With `--quantum 4.1`, the old code counted
-bars of 98 clocks, which last 4.083 beats. Start then missed the bar lines of Link.
+a quantum whose bar is not a whole number of clocks. With `--quantum 4.1`, a bar holds 98.4 clocks,
+and a count of 98 clocks lasts 4.083 beats: Start would miss the bar lines of Link.
 
 ## SuperCollider
 
@@ -103,28 +103,34 @@ devices. No other network code is needed.
   the same, and Link 3.0.6 skips the new entries of the messages.
 
 A part that starts with `quant: -1` on `\linkStart` can start one bar early. sclang receives
-`\linkStart` at the moment link2midi commits the request, before the transport starts. Its clock
-also runs 0.2 s ahead. Thus the part starts one bar before the MIDI devices whenever a bar line falls 0.2 to
-0.3 s after the request. At 120 BPM that is one start in twenty. `examples/sync.scd` computes the
-bar of link2midi instead: the first bar line at least `~startLead` (0.3 s) after the request.
-`~startLead` copies `kStartLead`, and a test checks that the copies agree.
+`\linkStart` when link2midi commits the request, not when the transport starts, and its clock runs
+0.2 s ahead. So the part starts one bar before the MIDI devices whenever a bar line falls 0.2 to
+0.3 s after the request: at 120 BPM, one start in twenty. `examples/sync.scd` computes the bar of
+link2midi instead: the first bar line at least `~startLead` (0.3 s) after the request.
+`~startLead` copies `kStartLead`, and `tests/copies-test.cpp` checks that the copies agree.
 
 ## Measurements
 
 The measurements come from real processes on a Mac with macOS 26.6: link2midi, sclang 3.14.1 and
 `clockprobe`. `clockprobe` is a third Link peer with a virtual MIDI destination. For each message,
-it computes the distance from its own Link grid. sclang sends it an OSC message on each beat.
+it computes the distance from its own Link grid. sclang sends it an OSC message on each beat. The
+receive block of CoreMIDI only stamps the arrival of each MIDI message and queues it, without a
+lock. Another thread of the probe measures and prints, so the work of the probe does not delay the
+next packets.
 
 On 2026-12-14, with the code of this repository built by the `release` preset:
 
 | Measure | Result |
 |---|---|
-| MIDI Start against the Link bar line | +26 µs |
-| The part of sclang started by `\linkStart` | On the bar line of Start, +1.1 ms |
-| Arrival of the MIDI clocks, 1289 clocks | Median 48 µs, mean 52.5 µs, p99 94 µs. One clock arrived 2.3 ms late with its timestamp on the grid. |
-| Timestamps of the MIDI clocks | p99 0.7 µs from the grid. The clocks that CoreMIDI held at the change of tempo were up to 1.05 ms off the new grid. |
-| sclang event on each beat, with latency 0 and no server | Mean 0.96 ms late, at most 1.47 ms |
+| MIDI Start against the Link bar line | +29 µs |
+| The part of sclang started by `\linkStart` | On the bar line of Start, +0.1 ms |
+| Arrival of the MIDI clocks, 1290 clocks | Median 38 µs, mean 43.5 µs, p99 105 µs. Three clocks arrived 0.31 to 0.86 ms late, with their timestamps on the grid. The queue of the probe dropped no message. |
+| Timestamps of the MIDI clocks | Within 1.4 µs of the grid, except the clocks that CoreMIDI held at the change of tempo: up to 0.96 ms off the new grid. |
+| sclang event on each beat, with latency 0 and no server | Mean 0.82 ms late, at most 1.64 ms |
 | Change of tempo from 120 to 140 BPM in link2midi | The probe and sclang moved to 140 BPM. |
+
+In a run of the same day with an earlier probe, which locked a mutex and printed inside the receive
+block of CoreMIDI, one clock arrived 2.3 ms late with its timestamp on the grid.
 
 Earlier, with the same scheduling in the single file `link2midi.cpp` and Link 4.1.1:
 
@@ -153,8 +159,8 @@ in a few edge cases of the session.
 - Changes of tempo. A device computes the tempo from the time between the clocks and usually
   smooths it. It follows a change with a delay that depends on the model. The clocks that CoreMIDI
   already holds, at most 20 ms of them, keep the old tempo.
-- Jumps of the timeline. Two events make the count jump: link2midi joins an existing session, or a
-  peer calls `forceBeatAtTime`. Up to 0.25 beat, link2midi catches up: it sends the missing clocks at
+- Jumps of the timeline. The count jumps when link2midi joins an existing session, or when a peer
+  calls `forceBeatAtTime`. Up to 0.25 beat, link2midi catches up: it sends the missing clocks at
   once, or it waits. Over 0.25 beat, it stops the device and starts it again on the next bar line.
 - Peers started together. If two peers enable Link less than 0.5 s apart, the session id picks the
   session, not its age. In a test, link2midi joined the session of the probe at 100 BPM in place of
