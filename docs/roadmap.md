@@ -11,11 +11,11 @@ done, its description moves to README.md and implementation.md.
 
 1. A service. On the Pi, link2midi runs as a systemd unit, with no terminal. It starts at boot
    after the JACK server, and it sends Stop to the devices when systemd stops it.
-2. A client of JACK. In place of `--dest` and the destinations of CoreMIDI, link2midi opens a MIDI
-   output port of JACK through libjack. It writes each clock at the frame of its time on the Link
-   timeline. The MIDI bridge of JACK2 passes the port to the devices: `-X seq` on Linux,
-   `-X coremidi` on the Mac. link2midi does not know which devices listen. The same program runs
-   on the Pi and on the Mac.
+2. A client of JACK. In place of the destinations of CoreMIDI, link2midi opens a MIDI output port
+   of JACK through libjack. It writes each clock at the frame of its time on the Link timeline.
+   The MIDI bridge of JACK2 passes the port to the devices: `-X seq` on Linux, `-X coremidi` on
+   the Mac. Other clients of JACK can connect more ports to it. The same program runs on the Pi
+   and on the Mac.
 3. Routing through JACK. link2midi connects its clock port to the ports that its options name, by
    the name or an alias of the port, such as the port of the USB-MIDI adapter. When a port goes
    away and comes back, link2midi connects it again (`jack_set_port_registration_callback`).
