@@ -27,7 +27,7 @@ flowchart TB
 what was measured, and the limits.
 
 [docs/roadmap.md](docs/roadmap.md) states the next goals: a systemd service on a Raspberry Pi 5
-that sends the clock to a virtual MIDI port, and later the other direction, from MIDI clock to
+that sends the clock to a MIDI port of JACK, and later the other direction, from MIDI clock to
 Link. The macOS program that this file describes stays, for tests on the Mac.
 
 ## Requirements
