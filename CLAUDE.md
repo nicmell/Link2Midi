@@ -2,7 +2,9 @@
 
 An Ableton Link peer for macOS that sends MIDI beat clock through CoreMIDI. README.md covers the
 build, the use and the checks. docs/protocol.md covers Link and MIDI beat clock, and
-docs/implementation.md covers the design, the measurements and the limits.
+docs/implementation.md covers the design, the measurements and the limits. docs/roadmap.md covers
+the next goals and the open decisions: a systemd service on a Raspberry Pi 5, with a virtual MIDI
+port.
 
 ## Build and test
 

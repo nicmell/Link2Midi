@@ -169,7 +169,8 @@ in a few edge cases of the session.
   arrives, link2midi starts on the next bar line. An exact catch-up needs Song Position Pointer
   and Continue, with a resolution of one sixteenth. link2midi does not send them.
 - The other direction. For a MIDI master to drive the Link session, a bridge must estimate tempo
-  and phase from the incoming clocks, and call `forceBeatAtTime`. link2midi does not do it.
+  and phase from the incoming clocks, and call `forceBeatAtTime`. link2midi does not do it yet:
+  [roadmap.md](roadmap.md) lists it as a goal.
 - Network. Link uses UDP multicast on port 20808, on every active interface, loopback included. On
   one Mac it works with no network. Between Macs, the network must let multicast through.
 - Parsing. On 2026-12-07, four checks of the parsing of network messages landed on the 5.0 beta of
