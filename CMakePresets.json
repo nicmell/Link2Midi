@@ -14,7 +14,6 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
         "CMAKE_COMPILE_WARNING_AS_ERROR": true,
-        "CMAKE_OSX_SYSROOT": "macosx",
         "CMAKE_CXX_FLAGS_DEBUG": "-g -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE -D_GLIBCXX_ASSERTIONS"
       },
       "warnings": {
@@ -28,9 +27,35 @@
       }
     },
     {
-      "name": "lint",
+      "name": "macos",
       "hidden": true,
       "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_OSX_SYSROOT": "macosx"
+      }
+    },
+    {
+      "name": "linux-base",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "lint",
+      "hidden": true,
+      "inherits": "macos",
       "cacheVariables": {
         "LINK2MIDI_LINT": true,
         "LINK2MIDI_LLVM_BIN": "$env{QT_ROOT_DIR}/../../Qt Creator.app/Contents/Resources/libexec/clang/bin"
@@ -55,9 +80,28 @@
     },
     {
       "name": "release",
-      "inherits": "base",
+      "inherits": "macos",
       "displayName": "Optimized build, for use with devices",
       "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "linux",
+      "inherits": "linux-base",
+      "displayName": "Debug build on Linux, with the sanitizers",
+      "binaryDir": "${sourceDir}/build-linux",
+      "cacheVariables": {
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "linux-release",
+      "inherits": "linux-base",
+      "displayName": "Optimized build on Linux, for use with devices",
+      "binaryDir": "${sourceDir}/build-linux-release",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
@@ -76,6 +120,15 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "linux",
+      "configurePreset": "linux",
+      "jobs": 3
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux-release"
     }
   ],
   "testPresets": [
@@ -102,6 +155,17 @@
         "ASAN_OPTIONS": "halt_on_error=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
       }
+    },
+    {
+      "name": "linux",
+      "configurePreset": "linux",
+      "output": {
+        "outputOnFailure": true
+      },
+      "environment": {
+        "ASAN_OPTIONS": "halt_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
     }
   ],
   "workflowPresets": [
@@ -119,6 +183,23 @@
         {
           "type": "test",
           "name": "gate"
+        }
+      ]
+    },
+    {
+      "name": "linux",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux"
+        },
+        {
+          "type": "build",
+          "name": "linux"
+        },
+        {
+          "type": "test",
+          "name": "linux"
         }
       ]
     }
