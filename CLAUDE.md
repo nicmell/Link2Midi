@@ -19,6 +19,8 @@ the next goals and the open decisions: a systemd service on a Raspberry Pi 5, as
   are not from LLVM 22, the configure fails.
 - `cmake --preset release` and `cmake --build --preset release` build the programs for use with
   devices.
+- `limactl shell link2midi cmake --workflow --preset linux` builds and runs the unit tests on
+  Linux, in the Lima VM of `vm/lima.yaml`. The "Linux" section of README.md creates the VM.
 - The unit tests do not reach CoreMIDI or the network. For a change to `src/main.cpp` or to the
   timing, run clockprobe, link2midi and sclang together, as the "Measure" section of README.md
   describes.
@@ -34,6 +36,8 @@ the next goals and the open decisions: a systemd service on a Raspberry Pi 5, as
 - `tools/`: `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools.
 - `examples/sync.scd`: sclang in the session of link2midi.
 - `external/link`: the Link submodule at the tag `Link-4.1.1`, with asio.
+- `vm/lima.yaml`: a Lima VM of Debian 13 for arm64, with `jackd`, its MIDI bridge `-X seq` and the
+  ALSA sequencer.
 
 ## Conventions
 

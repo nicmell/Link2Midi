@@ -35,6 +35,8 @@ Link. The macOS program that this file describes stays, for tests on the Mac.
 - macOS with Xcode. The build and the measurements used macOS 26.6 and Apple clang 21.
 - CMake 3.28 or newer, and Ninja.
 - For SuperCollider: SuperCollider 3.14.
+- For the Linux VM of development: [Lima](https://github.com/lima-vm/lima) and QEMU, from Homebrew
+  (`brew install lima qemu`). The VM used Lima 2.3.1 and QEMU 11.1.4.
 - For the checks of development only: clang-format and clang-tidy from LLVM 22, and
   [sclang-lint](https://github.com/nicmell/sclang-lint). The configure takes the LLVM tools from
   the Qt Creator of the Qt install that `QT_ROOT_DIR` names, such as
@@ -155,6 +157,32 @@ hardened libc++, clang-tidy in the build, the unit tests, clang-format of each C
 `sclang-lint` of each `.scd` file, and `clang-tidy --verify-config`. The first configure of a clone
 sets `core.hooksPath` to `.githooks/`, whose pre-push hook runs the gate.
 
+### Linux
+
+[vm/lima.yaml](vm/lima.yaml) defines a Lima VM of Debian 13 for arm64, the release of Raspberry Pi
+OS on the Pi. The VM runs `jackd` as a systemd service, with the MIDI bridge `-X seq` of the Pi
+and the loopback card `snd-aloop` in place of a sound card. apt reads a snapshot of Debian at a
+fixed date. Create the VM from the folder of the repository, which the VM mounts at the same path:
+
+```sh
+limactl create --name link2midi --mount-only "$PWD:w" vm/lima.yaml
+limactl start link2midi
+limactl restart link2midi
+```
+
+The restart puts the shells of the VM in the group `audio`, which gives a client of JACK its
+realtime priority. Before the restart, the shells keep the groups of the first SSH connection of
+Lima, which opens before the provision script adds the group.
+
+Build and run the unit tests in `build-linux/`, with AddressSanitizer, LeakSanitizer and UBSan:
+
+```sh
+limactl shell link2midi cmake --workflow --preset linux
+```
+
+The `linux-release` preset builds the optimized programs into `build-linux-release/`. The lints
+run only in the gate on the Mac, where every C++ file of the project builds.
+
 The checks follow the `project-setup` skill of nick-rules, whose C++ reference gives the reason of
 each setting. These settings are this project's own:
 
@@ -171,6 +199,12 @@ each setting. These settings are this project's own:
   `static_cast<void>` and a comment that gives the reason.
 - The gate builds with 4 jobs, because clang-tidy takes up to 0.9 GB for each file with the
   headers of Link and asio. On a Mac with 10 cores, the gate builds from clean in 18 s.
+- `CMAKE_CXX_SCAN_FOR_MODULES` is off. For C++23 sources, CMake scans for modules with
+  `clang-scan-deps`, which the `clang` package of Debian does not install. The project has no
+  modules.
+- The `linux` preset builds with 3 jobs. In the VM, one compile with AddressSanitizer took up to
+  0.89 GB, and the VM has 3.4 GB free with `jackd` running. With 3 jobs on its 4 cores, the VM
+  builds from clean in 8 s.
 
 | Folder | Content |
 |---|---|
@@ -179,6 +213,7 @@ each setting. These settings are this project's own:
 | `tools/` | `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools. |
 | `examples/` | `sync.scd`, sclang in the session of link2midi. |
 | `external/link` | The Link submodule at the tag `Link-4.1.1`. |
+| `vm/` | `lima.yaml`, the Lima VM of Debian 13 with JACK and the ALSA sequencer. |
 
 ## Dependencies
 

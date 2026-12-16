@@ -1,0 +1,83 @@
+# A Lima VM of Debian 13 for arm64, with JACK and the ALSA sequencer. README.md gives the commands.
+
+vmType: qemu
+arch: aarch64
+cpus: 4
+memory: 4GiB
+disk: 20GiB
+
+images:
+  # The generic image: the kernel of the genericcloud image has no sound.
+  - location: https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-generic-arm64-20261130-2678.qcow2
+    arch: aarch64
+    digest: sha512:cb7b8eeebba4ba932fbae212e4753d01ea6df1886d896ce8aee90200744bae7ef9b737de117ac9c3fd89b65a1c282f0fbaf3143769d00c619390c9c3117c052f
+
+# limactl create --mount-only mounts the repository.
+mounts: []
+
+containerd:
+  system: false
+  user: false
+
+provision:
+  - mode: dependency
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      # A snapshot at least 7 days old: no package newer than that, and the same versions in each VM.
+      cat >/etc/apt/sources.list.d/debian.sources <<'EOF'
+      Types: deb
+      URIs: https://snapshot.debian.org/archive/debian/20261209T000000Z/
+      Suites: trixie trixie-updates
+      Components: main
+      Check-Valid-Until: no
+      Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+
+      Types: deb
+      URIs: https://snapshot.debian.org/archive/debian-security/20261209T000000Z/
+      Suites: trixie-security
+      Components: main
+      Check-Valid-Until: no
+      Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+      EOF
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      packages="clang libclang-rt-19-dev cmake ninja-build pkgconf libjack-jackd2-dev jackd2
+        jack-example-tools alsa-utils time"
+      if ! dpkg-query -W $packages >/dev/null 2>&1; then
+        export DEBIAN_FRONTEND=noninteractive
+        echo "jackd2 jackd/tweak_rt_limits boolean true" | debconf-set-selections
+        apt-get update
+        apt-get install -y --no-install-recommends $packages
+      fi
+      usermod -aG audio "{{.User}}"
+
+      printf '%s\n' snd-aloop snd-seq snd-seq-dummy >/etc/modules-load.d/link2midi.conf
+      modprobe -a snd-aloop snd-seq snd-seq-dummy
+
+      # The server of the Pi, with the MIDI bridge and the loopback card in place of its sound card.
+      echo 'JACK_OPTS="-R -d alsa -d hw:Loopback -r 48000 -p 1024 -n 3 -i 2 -o 2 -X seq"' \
+        >/etc/default/jackd
+      cat >/etc/systemd/system/jackd.service <<'EOF'
+      [Unit]
+      Description=JACK Audio Connection Kit
+      After=sound.target
+
+      [Service]
+      Environment=JACK_NO_AUDIO_RESERVATION=1
+      EnvironmentFile=/etc/default/jackd
+      ExecStart=/usr/bin/jackd $JACK_OPTS
+      User={{.User}}
+      Group=audio
+      LimitRTPRIO=95
+      LimitMEMLOCK=infinity
+      Restart=on-failure
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+      EOF
+      systemctl daemon-reload
+      systemctl enable --now jackd.service

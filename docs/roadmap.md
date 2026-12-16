@@ -172,7 +172,9 @@ These facts come from the sources of RtMidi 6.1.0, RouteMIDI 1.0.2, JACK2 1.9.22
   times of `jack_get_cycle_times` go to `beatAtTime` of Link as they are.
 - The bridges give the ports of the devices numbers, in the order in which they find them.
   `-X seq` names them `system:midi_playback_N` and `system:midi_capture_N`, with the name of the
-  ALSA client in two aliases, such as `alsa_pcm:<client>/midi_playback_1`. `-X coremidi` names
+  ALSA client in two aliases. The aliases take the direction of the ALSA port: in the VM,
+  `system:midi_playback_1` has the aliases `alsa_pcm:Midi-Through/midi_capture_1` and
+  `Midi-Through:midi/capture_1`. `-X coremidi` names
   them `system_midi:playback_N` and `system_midi:capture_N`, with the name of the CoreMIDI endpoint
   in an alias, such as `coremidi:virtual1:in1`. JACK finds a port by its name or by an alias
   (`JackPort::NameEquals`).
