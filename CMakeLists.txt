@@ -29,7 +29,8 @@ endif()
 enable_testing()
 
 add_library(link2midi-core STATIC
-    src/clock-scheduler.cpp src/clock-scheduler.hpp src/options.cpp src/options.hpp)
+    src/clock-scheduler.cpp src/clock-scheduler.hpp src/jack-cycle.cpp src/jack-cycle.hpp
+    src/options.cpp src/options.hpp)
 target_include_directories(link2midi-core PUBLIC src)
 target_link_libraries(link2midi-core PUBLIC Ableton::Link)
 link2midi_checks(link2midi-core)

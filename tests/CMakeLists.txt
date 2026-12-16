@@ -1,6 +1,6 @@
 add_executable(link2midi-tests
     allocation-count.cpp allocation-count.hpp catch-main.cpp clock-scheduler-test.cpp
-    copies-test.cpp options-test.cpp)
+    copies-test.cpp jack-cycle-test.cpp options-test.cpp)
 target_include_directories(link2midi-tests SYSTEM PRIVATE
     ${PROJECT_SOURCE_DIR}/external/link/third_party/catch)
 target_compile_definitions(link2midi-tests PRIVATE
