@@ -3,6 +3,7 @@
 #include <ableton/Link.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -13,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -33,6 +35,11 @@ constexpr double kWholeNumberTolerance = 1e-9;
 
 constexpr std::size_t kEventCapacity = 512;
 
+constexpr std::array<std::uint8_t, 1> kClockBytes{0xF8};
+// A receiver counts the first clock after Start as the first of the song.
+constexpr std::array<std::uint8_t, 2> kStartAndClockBytes{0xFA, 0xF8};
+constexpr std::array<std::uint8_t, 1> kStopBytes{0xFC};
+
 std::int64_t ceilToMultiple(std::int64_t value, std::int64_t step) {
   const auto remainder = ((value % step) + step) % step;
   return remainder == 0 ? value : value + (step - remainder);
@@ -43,6 +50,18 @@ double beatOfClock(std::int64_t clock) {
 }
 
 } // namespace
+
+std::span<const std::uint8_t> statusBytes(MidiMessage message) {
+  switch (message) {
+  case MidiMessage::Clock:
+    return kClockBytes;
+  case MidiMessage::StartAndClock:
+    return kStartAndClockBytes;
+  case MidiMessage::Stop:
+    return kStopBytes;
+  }
+  std::unreachable();
+}
 
 std::expected<ClockTiming, std::string>
 ClockTiming::create(const UncheckedTiming &timing) {

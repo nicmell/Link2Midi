@@ -3,6 +3,7 @@
 
 #include "clock-scheduler.hpp"
 #include "options.hpp"
+#include "session.hpp"
 
 #include <ableton/Link.hpp>
 
@@ -19,8 +20,8 @@
 #include <exception>
 #include <expected>
 #include <format>
-#include <iostream>
 #include <print>
+#include <ranges>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -33,14 +34,10 @@ namespace {
 using link2midi::ClockScheduler;
 using link2midi::Command;
 using link2midi::MidiEvent;
-using link2midi::MidiMessage;
 using link2midi::Options;
 using link2midi::Program;
 using namespace std::chrono_literals;
 
-constexpr std::uint8_t kTimingClock = 0xF8;
-constexpr std::uint8_t kStart = 0xFA;
-constexpr std::uint8_t kStop = 0xFC;
 constexpr auto kWakeInterval = 1ms;
 constexpr std::size_t kNameCapacity = 256;
 
@@ -99,19 +96,10 @@ public:
   }
 
   void send(const MidiEvent &event, const ableton::Link::Clock &clock) const {
-    const MIDITimeStamp when = clock.microsToTicks(event.time);
-    switch (event.message) {
-    case MidiMessage::Clock:
-      sendWords(std::array{umpWord(kTimingClock)}, when);
-      return;
-    case MidiMessage::StartAndClock:
-      // A receiver counts the first clock after Start as the first of the song.
-      sendWords(std::array{umpWord(kStart), umpWord(kTimingClock)}, when);
-      return;
-    case MidiMessage::Stop:
-      sendWords(std::array{umpWord(kStop)}, when);
-      return;
-    }
+    sendWords(link2midi::statusBytes(event.message) |
+                  std::views::transform(umpWord) |
+                  std::ranges::to<std::vector>(),
+              clock.microsToTicks(event.time));
   }
 
 private:
@@ -157,26 +145,6 @@ void runClock(const ableton::Link &link, const MidiOut &out,
   }
 }
 
-void handleCommand(ableton::Link &link, std::string_view line, double quantum) {
-  auto session = link.captureAppSessionState();
-  const auto now = link.clock().micros();
-  if (line.empty()) {
-    if (session.isPlaying()) {
-      session.setIsPlaying(false, now);
-    } else {
-      link2midi::startOnNextBar(session, now, quantum);
-    }
-  } else if (line == "+" || line == "-") {
-    session.setTempo(session.tempo() + (line == "+" ? 1.0 : -1.0), now);
-  } else if (const auto bpm = link2midi::parseTempo(line); bpm.has_value()) {
-    session.setTempo(*bpm, now);
-  } else {
-    std::println(stderr, "{}", bpm.error());
-    return;
-  }
-  link.commitAppSessionState(session);
-}
-
 std::expected<MidiOut, std::string> selectDestinations(const Options &options) {
   auto out = MidiOut::create(options.lookahead());
   if (!out) {
@@ -212,24 +180,13 @@ int run(const Options &options) {
   }
 
   ableton::Link link{options.bpm()};
-  link.enableStartStopSync(true);
-  link.setNumPeersCallback(
-      [](std::size_t peers) { std::println("peers: {}", peers); });
-  link.setTempoCallback(
-      [](double bpm) { std::println("tempo: {:.2f} BPM", bpm); });
-  link.setStartStopCallback([](bool playing) {
-    std::println("{}", playing ? "playing" : "stopped");
-  });
-  link.enable(true);
+  link2midi::joinSession(link);
 
   ClockScheduler scheduler{options.timing()};
   std::jthread clockThread{[&](const std::stop_token &stop) {
     runClock(link, *out, scheduler, stop);
   }};
-  std::string line;
-  while (std::getline(std::cin, line) && line != "q") {
-    handleCommand(link, line, options.timing().quantum());
-  }
+  link2midi::readCommands(link, options.timing().quantum());
   clockThread.request_stop();
   clockThread.join();
   return 0;

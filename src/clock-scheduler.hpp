@@ -50,6 +50,9 @@ private:
 /// A MIDI message that link2midi sends.
 enum class MidiMessage : std::uint8_t { Clock, StartAndClock, Stop };
 
+/// The status bytes of the messages, in the order in which they go out.
+[[nodiscard]] std::span<const std::uint8_t> statusBytes(MidiMessage message);
+
 /// A MIDI message and the host time at which it reaches the devices.
 struct MidiEvent {
   MidiMessage message;
