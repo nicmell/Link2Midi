@@ -35,6 +35,13 @@ target_include_directories(link2midi-core PUBLIC src)
 target_link_libraries(link2midi-core PUBLIC Ableton::Link)
 link2midi_checks(link2midi-core)
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(JACK REQUIRED IMPORTED_TARGET jack)
+
+add_executable(link2midi-jack src/jack-main.cpp)
+target_link_libraries(link2midi-jack PRIVATE link2midi-core PkgConfig::JACK)
+link2midi_checks(link2midi-jack)
+
 if(APPLE)
     add_executable(link2midi src/main.cpp)
     target_link_libraries(link2midi PRIVATE
