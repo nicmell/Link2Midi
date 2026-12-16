@@ -1,9 +1,11 @@
 # link2midi
 
-link2midi is an [Ableton Link](https://www.ableton.com/link/) peer for macOS that sends MIDI beat
-clock to the MIDI destinations of the Mac. A synth or a drum machine that follows MIDI clock then
-plays in time and in phase with every Link app on the local network. SuperCollider joins the same
-session through `LinkClock`, and its patterns land on the same bar lines as the MIDI devices.
+link2midi is an [Ableton Link](https://www.ableton.com/link/) peer that sends MIDI beat clock. A
+synth or a drum machine that follows MIDI clock then plays in time and in phase with every Link app
+on the local network. Two programs send it: `link2midi` to the MIDI destinations of the Mac through
+CoreMIDI, and `link2midi-jack` to a MIDI port of [JACK](https://jackaudio.org), on the Mac and on
+Linux. SuperCollider joins the same session through `LinkClock`, and its patterns land on the same
+bar lines as the MIDI devices.
 
 ```mermaid
 flowchart TB
@@ -26,14 +28,18 @@ flowchart TB
 [docs/implementation.md](docs/implementation.md) explains how link2midi turns one into the other,
 what was measured, and the limits.
 
-[docs/roadmap.md](docs/roadmap.md) states the next goals: a systemd service on a Raspberry Pi 5
-that sends the clock to a MIDI port of JACK, and later the other direction, from MIDI clock to
-Link. The macOS program that this file describes stays, for tests on the Mac.
+[docs/roadmap.md](docs/roadmap.md) states the next goals: link2midi-jack as a systemd service on a
+Raspberry Pi 5, Start and Stop over MIDI, and later the other direction, from MIDI clock to Link.
+The CoreMIDI program stays, for tests on the Mac.
 
 ## Requirements
 
 - macOS with Xcode. The build and the measurements used macOS 26.6 and Apple clang 21.
 - CMake 3.28 or newer, and Ninja.
+- JACK2 and pkgconf, which the build needs for link2midi-jack. On the Mac, install them from
+  Homebrew (`brew install jack pkgconf`). The build used JACK 1.9.22 and pkgconf 3.0.1.
+  link2midi-jack needs a running JACK server with a MIDI bridge: `brew services start jack` runs
+  `jackd -X coremidi -d coreaudio`.
 - For SuperCollider: SuperCollider 3.14.
 - For the Linux VM of development: [Lima](https://github.com/lima-vm/lima) and QEMU, from Homebrew
   (`brew install lima qemu`). The VM used Lima 2.3.1 and QEMU 11.1.4.
@@ -60,7 +66,8 @@ cmake --preset release
 cmake --build --preset release
 ```
 
-The build writes `build-release/link2midi` and `build-release/clockprobe`.
+The build writes `build-release/link2midi`, `build-release/link2midi-jack` and
+`build-release/clockprobe`.
 
 ## Use
 
@@ -76,17 +83,36 @@ Send the clock to each destination whose name contains a text, without regard to
 ./build-release/link2midi --dest "Digitakt" --bpm 120
 ```
 
+`link2midi-jack` writes the clock to its port `link2midi:clock_out` of JACK. List the MIDI inputs
+of JACK, with their aliases:
+
+```sh
+./build-release/link2midi-jack --list
+```
+
+On the Mac, `-X coremidi` shows each CoreMIDI destination as a port such as
+`system_midi:playback_1`, with the name of the destination in an alias such as
+`coremidi:Digitakt:in1`. `--dest` selects the ports whose name or alias contains the text:
+
+```sh
+./build-release/link2midi-jack --dest "Digitakt" --bpm 120
+```
+
+link2midi-jack connects `clock_out` to each selected port at the start, and again when a selected
+port registers, for example when a device comes back. Without `--dest` or `--all`, it connects
+nothing, and another program can connect `clock_out`.
+
 | Option | Default | Effect |
 |---|---|---|
 | `--list` | | Prints the destinations, with `->` before the selected ones, and exits. |
-| `--dest NAME` | none | Selects the destinations whose name contains `NAME`. Repeat it for more names. |
-| `--all` | | Selects every destination. |
+| `--dest NAME` | none | Selects the destinations whose name contains `NAME`. link2midi-jack also looks in the aliases of a port. Repeat it for more names. |
+| `--all` | | Selects every destination. For link2midi-jack, every MIDI input of the other clients of JACK. |
 | `--bpm BPM` | 120 | Tempo of a new session, from 20 to 999. An existing session keeps its tempo. |
 | `--quantum BEATS` | 4 | Beats per bar. It must equal the quantum of the other peers, and a bar must hold a whole number of clocks (beats × 24). |
-| `--lookahead-ms MS` | 20 | How far ahead the clocks go to CoreMIDI. Above 0, at most 1000. |
+| `--lookahead-ms MS` | 20 | link2midi only. How far ahead the clocks go to CoreMIDI. Above 0, at most 1000. |
 | `--offset-ms MS` | 0 | Sends every message earlier by this time, to make up for a slow device. From -1000 to 1000. |
 
-While link2midi runs, it reads commands on stdin:
+While link2midi or link2midi-jack runs, it reads commands on stdin:
 
 | Command | Effect |
 |---|---|
@@ -95,8 +121,11 @@ While link2midi runs, it reads commands on stdin:
 | a number | Sets the tempo, from 20 to 999 BPM. |
 | `q`, or Ctrl+D | Sends Stop to the devices that play, and exits. |
 
-Ctrl+C exits without Stop. On a wrong option, link2midi exits with 2. If CoreMIDI fails or no
-destination is selected, it exits with 1.
+Ctrl+C exits without Stop. On a wrong option, both programs exit with 2. link2midi exits with 1 if
+CoreMIDI fails or no destination is selected. link2midi-jack exits with 1 if no JACK server
+answers, if the clocks of JACK and Link disagree by more than 1 ms, or if the server went away. On
+`q`, link2midi-jack waits until the bridge takes the Stop, for 1 s at most. Then it prints the
+number of MIDI messages that its port refused, if there are any.
 
 For another app on the same Mac, turn on an IAC bus in Audio MIDI Setup. Then select the bus as
 the destination.
@@ -139,6 +168,13 @@ Start the three programs in this order, each in its own terminal:
 
 `clockprobe 40 3` runs for 40 seconds and enables Link after 3. Press Enter in link2midi to start
 and stop the transport. When it exits, clockprobe prints its statistics.
+
+To measure link2midi-jack, run it in place of link2midi, with a JACK server that runs
+`-X coremidi`. The bridge shows "Link Probe" to JACK as a port:
+
+```sh
+./build-release/link2midi-jack --dest "Link Probe" --bpm 120
+```
 
 ## Development
 
@@ -183,6 +219,18 @@ limactl shell link2midi cmake --workflow --preset linux
 The `linux-release` preset builds the optimized programs into `build-linux-release/`. The lints
 run only in the gate on the Mac, where every C++ file of the project builds.
 
+In the VM, link2midi-jack can send the clock to "Midi Through", a port of the ALSA sequencer that
+passes on what it receives. `aseqdump` prints each message that comes out. Run each command in its
+own terminal:
+
+```sh
+limactl shell link2midi aseqdump -p "Midi Through"
+```
+
+```sh
+limactl shell link2midi ./build-linux/link2midi-jack --dest Midi-Through
+```
+
 The checks follow the `project-setup` skill of nick-rules, whose C++ reference gives the reason of
 each setting. These settings are this project's own:
 
@@ -197,6 +245,9 @@ each setting. These settings are this project's own:
   `REQUIRE(x.has_value())` ends the test case.
 - `bugprone-unused-return-value.AllowCastToVoid` is on: the code ignores a result with
   `static_cast<void>` and a comment that gives the reason.
+- `bugprone-unused-return-value.CheckedFunctions` adds the functions of JACK that report an error
+  in their result, such as `jack_connect` and `jack_activate`. The headers of JACK mark no result
+  as one to use.
 - The gate builds with 4 jobs, because clang-tidy takes up to 0.9 GB for each file with the
   headers of Link and asio. On a Mac with 10 cores, the gate builds from clean in 18 s.
 - `CMAKE_CXX_SCAN_FOR_MODULES` is off. For C++23 sources, CMake scans for modules with
@@ -208,8 +259,8 @@ each setting. These settings are this project's own:
 
 | Folder | Content |
 |---|---|
-| `src/` | `link2midi`: `ClockScheduler` and `ClockTiming` in `clock-scheduler.*`, `Options` in `options.*`, and CoreMIDI, the clock thread and the commands on stdin in `main.cpp`. |
-| `tests/` | `link2midi-tests`, with Catch. |
+| `src/` | `ClockScheduler`, `ClockTiming` and `Window` in `clock-scheduler.*`, `Options` in `options.*`, the commands on stdin and the start of the session in `session.*`, and the frames of a cycle of JACK in `jack-cycle.*`. `main.cpp` is link2midi, with CoreMIDI and the clock thread. `jack-main.cpp` is link2midi-jack, with the client of JACK. |
+| `tests/` | `link2midi-tests`, with Catch. `allocation-count.*` counts the allocations of a thread. |
 | `tools/` | `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools. |
 | `examples/` | `sync.scd`, sclang in the session of link2midi. |
 | `external/link` | The Link submodule at the tag `Link-4.1.1`. |
@@ -222,6 +273,7 @@ each setting. These settings are this project's own:
 | [Ableton Link](https://github.com/Ableton/link) 4.1.1 | `external/link` | GPL-2.0-or-later, or a commercial license from Ableton |
 | [asio](https://think-async.com/Asio/) 1.38.2, bundled with Link | `external/link/modules/asio-standalone` | BSL-1.0 |
 | [Catch](https://github.com/catchorg/Catch2) 2.13.10, bundled with Link, for the tests only | `external/link/third_party/catch` | BSL-1.0 |
+| [JACK2](https://jackaudio.org) 1.9.22, its library `libjack`, for link2midi-jack | Homebrew on the Mac, apt on Linux | LGPL-2.1-or-later |
 
 ## License
 

@@ -21,18 +21,25 @@ the next goals and the open decisions: a systemd service on a Raspberry Pi 5, as
   devices.
 - `limactl shell link2midi cmake --workflow --preset linux` builds and runs the unit tests on
   Linux, in the Lima VM of `vm/lima.yaml`. The "Linux" section of README.md creates the VM.
-- The unit tests do not reach CoreMIDI or the network. For a change to `src/main.cpp` or to the
-  timing, run clockprobe, link2midi and sclang together, as the "Measure" section of README.md
-  describes.
+- The unit tests do not reach CoreMIDI, JACK or the network. For a change to `src/main.cpp`,
+  `src/jack-main.cpp` or to the timing, run clockprobe, the program and sclang together, as the
+  "Measure" section of README.md describes. For a change to `src/jack-main.cpp`, also run
+  link2midi-jack in the VM against "Midi Through", as the "Linux" section of README.md describes.
 
 ## Layout
 
-- `src/clock-scheduler.*`: `ClockScheduler`, which turns a `SessionState` into timed MIDI events,
-  `ClockTiming`, and `kStartLead`. It does no I/O.
-- `src/options.*`: `Options::parse` and `parseTempo`.
-- `src/main.cpp`: CoreMIDI, the clock thread and the commands on stdin.
+- `src/clock-scheduler.*`: `ClockScheduler`, which turns a `SessionState` and a `Window` into timed
+  MIDI events, `ClockTiming`, `kStartLead` and `statusBytes`. It does no I/O.
+- `src/options.*`: `Options::parse` for the two programs, and `parseTempo`.
+- `src/session.*`: `joinSession` and `readCommands`, the session and the commands on stdin of the
+  two programs.
+- `src/jack-cycle.*`: `windowOf` and `frameOf`, the window and the frames of a cycle of JACK.
+- `src/main.cpp`: link2midi, with CoreMIDI and the clock thread.
+- `src/jack-main.cpp`: link2midi-jack, with the client of JACK, its process callback and its
+  connections.
 - `tests/`: `link2midi-tests`, with Catch 2 from `external/link/third_party/catch`.
   `copies-test.cpp` checks the constants that sclang copies from the C++ code.
+  `allocation-count.*` replaces `operator new` to count the allocations of a thread.
 - `tools/`: `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools.
 - `examples/sync.scd`: sclang in the session of link2midi.
 - `external/link`: the Link submodule at the tag `Link-4.1.1`, with asio.
