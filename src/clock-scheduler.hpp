@@ -67,7 +67,7 @@ class ClockScheduler {
 public:
   explicit ClockScheduler(const ClockTiming &timing) : m_timing{timing} {}
 
-  /// The events due up to the end of the window that no earlier call
+  /// The events due before the end of the window that no earlier call
   /// returned, in time order. An event due before the window goes at its
   /// begin.
   [[nodiscard]] std::vector<MidiEvent>
@@ -85,9 +85,11 @@ private:
 
   [[nodiscard]] bool onGrid(const ableton::Link::SessionState &session,
                             Window window, std::int64_t nextClock) const;
-  void followTransport(const ableton::Link::SessionState &session,
-                       Window window, std::int64_t nextClock,
-                       std::vector<MidiEvent> &events);
+  /// Updates the transport of the device to the session, and returns the
+  /// Stop that the window holds.
+  [[nodiscard]] std::optional<MidiEvent>
+  followTransport(const ableton::Link::SessionState &session, Window window,
+                  std::int64_t nextClock);
   [[nodiscard]] std::int64_t
   sendClocks(const ableton::Link::SessionState &session, Window window,
              std::int64_t nextClock, std::vector<MidiEvent> &events);

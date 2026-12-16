@@ -73,8 +73,13 @@ ClockScheduler::advance(const ableton::Link::SessionState &session,
     }
     m_transport = Stopped{};
   }
-  followTransport(session, window, nextClock, events);
+  const auto stop = followTransport(session, window, nextClock);
   m_nextClock = sendClocks(session, window, nextClock, events);
+  if (stop.has_value()) {
+    events.insert(
+        std::ranges::lower_bound(events, stop->time, {}, &MidiEvent::time),
+        *stop);
+  }
   return events;
 }
 
@@ -98,21 +103,24 @@ bool ClockScheduler::onGrid(const ableton::Link::SessionState &session,
          lead <= beatHorizon - beatNow + kJumpTolerance;
 }
 
-void ClockScheduler::followTransport(const ableton::Link::SessionState &session,
-                                     Window window, std::int64_t nextClock,
-                                     std::vector<MidiEvent> &events) {
+std::optional<MidiEvent>
+ClockScheduler::followTransport(const ableton::Link::SessionState &session,
+                                Window window, std::int64_t nextClock) {
   if (!session.isPlaying()) {
-    if (std::holds_alternative<Playing>(m_transport)) {
-      events.push_back(
-          {.message = MidiMessage::Stop,
-           .time = std::max(session.timeForIsPlaying() - m_timing.offset(),
-                            window.begin)});
+    if (!std::holds_alternative<Playing>(m_transport)) {
+      m_transport = Stopped{};
+      return std::nullopt;
+    }
+    const auto stopTime = session.timeForIsPlaying() - m_timing.offset();
+    if (stopTime >= window.end) {
+      return std::nullopt;
     }
     m_transport = Stopped{};
-    return;
+    return MidiEvent{.message = MidiMessage::Stop,
+                     .time = std::max(stopTime, window.begin)};
   }
   if (!std::holds_alternative<Stopped>(m_transport)) {
-    return;
+    return std::nullopt;
   }
   const double startBeat =
       session.beatAtTime(session.timeForIsPlaying(), m_timing.quantum());
@@ -121,6 +129,7 @@ void ClockScheduler::followTransport(const ableton::Link::SessionState &session,
   m_transport = Armed{.startClock = std::max(
                           ceilToMultiple(startClock, m_timing.clocksPerBar()),
                           ceilToMultiple(nextClock, m_timing.clocksPerBar()))};
+  return std::nullopt;
 }
 
 std::int64_t
@@ -131,7 +140,7 @@ ClockScheduler::sendClocks(const ableton::Link::SessionState &session,
     const auto sendTime =
         session.timeAtBeat(beatOfClock(nextClock), m_timing.quantum()) -
         m_timing.offset();
-    if (sendTime > window.end) {
+    if (sendTime >= window.end) {
       return nextClock;
     }
     const auto *armed = std::get_if<Armed>(&m_transport);

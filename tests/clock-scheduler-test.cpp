@@ -140,7 +140,8 @@ TEST_CASE("A jump of the timeline while the device plays stops it and starts "
   CHECK(starts.front().time == session.timeAtBeat(8.0, kQuantum));
 }
 
-TEST_CASE("A transport stop goes out at the stop time, earlier by the offset") {
+TEST_CASE("A transport stop goes out in the window that holds its time, "
+          "earlier by the offset") {
   const ableton::Link link{120.0};
   auto session = link.captureAppSessionState();
   ClockScheduler scheduler{timing(5ms)};
@@ -150,11 +151,88 @@ TEST_CASE("A transport stop goes out at the stop time, earlier by the offset") {
               .size() == 1);
 
   session.setIsPlaying(false, session.timeAtBeat(10.0, kQuantum));
-  const auto stops = only(runEveryMillisecond(scheduler, session, 5.001, 6.0),
+  const auto early = only(runEveryMillisecond(scheduler, session, 5.001, 9.9),
+                          MidiMessage::Stop);
+  const auto stops = only(runEveryMillisecond(scheduler, session, 9.901, 10.5),
                           MidiMessage::Stop);
 
+  CHECK(early.empty());
   REQUIRE(stops.size() == 1);
   CHECK(stops.front().time == session.timeAtBeat(10.0, kQuantum) - 5ms);
+}
+
+TEST_CASE("The clocks before a stop inside a window come before it") {
+  const ableton::Link link{120.0};
+  auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
+  REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 7.9),
+               MidiMessage::StartAndClock)
+              .size() == 1);
+
+  session.setIsPlaying(false, session.timeAtBeat(8.0, kQuantum));
+  std::vector<MidiEvent> events;
+  std::ranges::copy(
+      scheduler.advance(session, {.begin = session.timeAtBeat(7.95, kQuantum),
+                                  .end = session.timeAtBeat(8.1, kQuantum)}),
+      std::back_inserter(events));
+
+  const auto stops = only(events, MidiMessage::Stop);
+  REQUIRE(stops.size() == 1);
+  CHECK(stops.front().time == session.timeAtBeat(8.0, kQuantum));
+  CHECK(events.front().message == MidiMessage::Clock);
+  CHECK(std::ranges::is_sorted(events, {}, &MidiEvent::time));
+}
+
+TEST_CASE("A clock due at the end of a window goes out in the next window") {
+  const ableton::Link link{120.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  const auto clockTime = session.timeAtBeat(2.0, kQuantum);
+
+  const auto before = scheduler.advance(
+      session, {.begin = clockTime - 20ms, .end = clockTime - 10ms});
+  const auto ending =
+      scheduler.advance(session, {.begin = clockTime - 10ms, .end = clockTime});
+  std::vector<MidiEvent> next;
+  std::ranges::copy(
+      scheduler.advance(session, {.begin = clockTime, .end = clockTime + 10ms}),
+      std::back_inserter(next));
+
+  CHECK(before.empty());
+  CHECK(ending.empty());
+  REQUIRE(next.size() == 1);
+  CHECK(next.front().time == clockTime);
+}
+
+TEST_CASE("Windows with a gap between them send the clocks of the gap at the "
+          "start of the next window") {
+  const ableton::Link link{120.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  // One period of 1024 frames at 48 kHz. At 120 BPM a clock comes every
+  // 20833 us.
+  constexpr microseconds kPeriod = 21333us;
+  const auto start = session.timeAtBeat(1.0, kQuantum);
+  const auto resume = start + (4 * kPeriod);
+
+  static_cast<void>(
+      scheduler.advance(session, {.begin = start, .end = start + kPeriod}));
+  std::vector<MidiEvent> events;
+  std::ranges::copy(
+      scheduler.advance(session, {.begin = resume, .end = resume + kPeriod}),
+      std::back_inserter(events));
+
+  // The clocks 2, 3 and 4 after beat 1 fall in the gap, and the clock 5 in
+  // the window.
+  REQUIRE(events.size() == 4);
+  CHECK(std::ranges::all_of(events, [](const MidiEvent &event) {
+    return event.message == MidiMessage::Clock;
+  }));
+  CHECK(events[0].time == resume);
+  CHECK(events[1].time == resume);
+  CHECK(events[2].time == resume);
+  CHECK(events[3].time == session.timeAtBeat(1.0 + (5.0 / 24.0), kQuantum));
 }
 
 TEST_CASE("Finishing while the device plays stops it") {
