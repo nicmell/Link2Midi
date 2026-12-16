@@ -213,12 +213,41 @@ link2midi instead: the first bar line at least `~startLead` (0.3 s) after the re
 
 ## Measurements
 
-The measurements come from real processes on a Mac with macOS 26.6: link2midi, sclang 3.14.1 and
-`clockprobe`. `clockprobe` is a third Link peer with a virtual MIDI destination. For each message,
-it computes the distance from its own Link grid. sclang sends it an OSC message on each beat. The
-receive block of CoreMIDI only stamps the arrival of each MIDI message and queues it, without a
-lock. Another thread of the probe measures and prints, so the work of the probe does not delay the
-next packets.
+The measurements come from real processes on a Mac with macOS 26.6: link2midi or link2midi-jack,
+sclang 3.14.1 and `clockprobe`. `clockprobe` is a third Link peer with a virtual MIDI destination.
+For each message, it computes the distance from its own Link grid. sclang sends it an OSC message
+on each beat. The receive block of CoreMIDI only stamps the arrival of each MIDI message and
+queues it, without a lock. Another thread of the probe measures and prints, so the work of the
+probe does not delay the next packets.
+
+On 2026-12-16, with the code of this repository after the changes for JACK, built by the
+`release` preset, clockprobe and sclang ran with each program in turn. In each run, Enter started
+the transport, `140` set the tempo, Enter stopped and started the transport again, and `q` ended
+the run while the transport played. The JACK server ran `jackd -X coremidi -d coreaudio`, at
+44.1 kHz with periods of 256 frames.
+
+| Measure | link2midi | link2midi-jack |
+|---|---|---|
+| MIDI Start against the Link bar line, two starts | +23 and +24 µs | +8 and +24 µs |
+| The part of sclang started by `\linkStart` | +1.05 ms from the bar line | +0.08 ms from the bar line |
+| Arrival of the MIDI clocks | 1721 clocks: median 24 µs late, p99 35 µs, at most 52 µs | 1724 clocks: median 10 µs late, p99 31 µs. One clock arrived 0.93 ms late at the change of tempo, and two arrived 5.8 ms early. |
+| Timestamps of the MIDI clocks | From 3.6 to 0.3 µs early | Median 16.7 µs early, p99 2.3 µs early, except the three clocks above |
+| sclang event on each beat, with latency 0 and no server | Mean 0.67 ms late, at most 1.06 ms | Mean 0.54 ms late, at most 1.07 ms |
+| Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. | The probe and sclang moved to 140 BPM. |
+| Stop on Enter, and on `q` while the transport played | Both arrived. | Both arrived, and the port refused no message. |
+
+The frame of an event rounds its time down, so the timestamps of link2midi-jack come early by up to
+one frame: 22.7 µs at 44.1 kHz. The clock 0.93 ms late was already written when the tempo changed,
+and kept the old tempo.
+
+The two early clocks come from the race of `-X coremidi` in
+[The MIDI bridges of JACK](#the-midi-bridges-of-jack): each went out twice, one period early and
+then on time. Two longer runs of link2midi-jack at 100 BPM, with a copy of clockprobe that counts
+the clocks that arrive twice or never, measured the rate. In 7 minutes, of 16,680 clocks, one
+arrived twice and two never arrived. A test client that writes a counter at frame 0 of every cycle
+measured the bridge itself: of 10,337 counters in 60 s, the bridge lost 27 and sent 26 twice. A
+device that misses a clock, or counts one twice, plays one clock off the session until the next
+Start.
 
 On 2026-12-14, with the code of this repository built by the `release` preset:
 

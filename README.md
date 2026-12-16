@@ -176,6 +176,10 @@ To measure link2midi-jack, run it in place of link2midi, with a JACK server that
 ./build-release/link2midi-jack --dest "Link Probe" --bpm 120
 ```
 
+clockprobe then reports a few clocks one period of JACK early. The bridge sends each of them
+twice, early and then on time
+([docs/implementation.md](docs/implementation.md#the-midi-bridges-of-jack)).
+
 ## Development
 
 ```sh
