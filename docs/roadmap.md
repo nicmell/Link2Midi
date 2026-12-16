@@ -16,8 +16,9 @@ done, its description moves to README.md and implementation.md.
    timeline. The MIDI bridge of JACK2 passes the port to the devices: `-X seq` on Linux,
    `-X coremidi` on the Mac. link2midi does not know which devices listen. The same program runs
    on the Pi and on the Mac.
-3. Routing through JACK. A connection of JACK joins the clock port to the port of the USB-MIDI
-   adapter. The open decisions list who makes it.
+3. Routing through JACK. link2midi connects its clock port to the ports that its options name, by
+   the name or an alias of the port, such as the port of the USB-MIDI adapter. When a port goes
+   away and comes back, link2midi connects it again (`jack_set_port_registration_callback`).
 4. Control over MIDI. A MIDI input port of JACK takes the place of the commands on stdin. sclang,
    or any other program or device that sends MIDI, starts and stops the transport through it. The
    section "Control over MIDI" states the messages.
@@ -27,8 +28,9 @@ done, its description moves to README.md and implementation.md.
    for tests on the Mac.
 7. Development on the Mac. A virtual machine of [Lima](https://github.com/lima-vm/lima) on QEMU,
    defined in this repository, runs Debian 13 for arm64, the release of Raspberry Pi OS on the Pi.
-   It builds the program of the Pi and runs its tests, with a JACK server on the dummy driver and
-   a kernel that has the ALSA sequencer. The Pi serves for the measurements and the final tests.
+   It builds the program of the Pi and runs its tests, with a JACK server and the MIDI bridge of
+   the Pi, on a kernel that has the ALSA sequencer. The Pi serves for the measurements and the
+   final tests.
 8. The other direction, later. The metronome in its OUT mode sends MIDI clock, and a program on
    the Pi moves the tempo and the phase of the Link session to follow it.
 
@@ -139,24 +141,48 @@ These facts come from the sources of RtMidi 6.1.0, RouteMIDI 1.0.2, JACK2 1.9.22
 
 - The JACK server of the Pi. `jackd.service` runs JACK2 1.9.22 with a period of 1024 frames at
   48 kHz, 21.3 ms (`-p1024 -n 3` in `/etc/default/jackd`). Its options have no `-X`, so the server
-  has no MIDI bridge yet. `scsynth.service` needs the server.
+  has no MIDI bridge yet. `scsynth.service` needs the server. The server runs in the asynchronous
+  mode of JACK2, its default: the `-S` of these options belongs to the ALSA backend, and selects
+  samples of 16 bits.
+- The JACK server of the Mac. The Homebrew service runs `jackd -X coremidi -d coreaudio`, at
+  44.1 kHz with a period of 256 frames, 5.8 ms, in the asynchronous mode.
+- `-X` names a MIDI bridge in two places. `-X seq` is an option of the ALSA backend, and goes after
+  `-d alsa` (`JackAlsaDriver.cpp`). `-X coremidi` is an option of the server, and goes before `-d`
+  (`Jackdmp.cpp`). The dummy backend has no MIDI bridge.
 - RtMidi on JACK moves each message to the start of a period. `jackProcessOut` writes each waiting
   message at frame 0 of the next period (`jack_midi_event_reserve(buff, 0, space)`). On the Pi, a
   period is longer than the 20.8 ms between two clocks at 120 BPM. So some periods hold two clocks,
   and the two leave together. A client of libjack writes each message at its own frame.
 - The MIDI bridges of JACK2 keep the frame of each message. `-X seq` (`linux/alsa/alsa_seqmidi.c`)
   puts each message on a queue of the ALSA sequencer, at the time of its frame plus one period
-  (`snd_seq_ev_schedule_real`). The kernel of the Pi runs the queues on its high-resolution timer
-  (`CONFIG_SND_SEQ_HRTIMER_DEFAULT=y`). `-X coremidi` (`macosx/coremidi/JackCoreMidiOutputPort.mm`)
-  gives CoreMIDI a timestamp for each message.
+  after the cycle in which the bridge writes it (`snd_seq_ev_schedule_real`). The kernel of the Pi
+  runs the queues on its high-resolution timer (`CONFIG_SND_SEQ_HRTIMER_DEFAULT=y`). `-X coremidi`
+  (`macosx/coremidi/JackCoreMidiOutputPort.mm`) gives CoreMIDI a timestamp for each message, by the
+  same rule.
+- In the asynchronous mode, the server writes the output of a cycle during the next cycle
+  (`ProcessAsync` of JACK2). So a message leaves the bridge two periods after the start of the
+  cycle in which a client writes it: 42.7 ms on the Pi, 11.6 ms on the Mac. `-X coremidi` reports
+  this delay as the playback latency of its ports: 512 frames on the Mac. `-X seq` reports no
+  latency.
+- `-X seq` reads one MIDI message from each event of JACK. It encodes the first message of the
+  event (`snd_midi_event_encode`) and drops the rest of the bytes.
 - JACK and Link read the same clock. On Linux, both read `CLOCK_MONOTONIC_RAW`: JACK through its
   default clock source (`JackLinuxTime.c`), and Link through `platforms/Config.hpp`. On macOS, both
-  read `mach_absolute_time`. The times of `jack_get_cycle_times` go to `beatAtTime` of Link as they
-  are.
-- The bridges give the ports of the devices numbers. `-X seq` names them `system:midi_playback_N`
-  and `system:midi_capture_N` in the order in which it finds them, with the name of the ALSA port
-  as an alias. `-X coremidi` starts again when a CoreMIDI device comes or goes, and the connections
-  of its ports go. A connection must be made by name, and made again.
+  read `mach_absolute_time`, and on the Mac `jack_get_time` and Link agreed to the microsecond. The
+  times of `jack_get_cycle_times` go to `beatAtTime` of Link as they are.
+- The bridges give the ports of the devices numbers, in the order in which they find them.
+  `-X seq` names them `system:midi_playback_N` and `system:midi_capture_N`, with the name of the
+  ALSA client in two aliases, such as `alsa_pcm:<client>/midi_playback_1`. `-X coremidi` names
+  them `system_midi:playback_N` and `system_midi:capture_N`, with the name of the CoreMIDI endpoint
+  in an alias, such as `coremidi:virtual1:in1`. JACK finds a port by its name or by an alias
+  (`JackPort::NameEquals`).
+- When a CoreMIDI device comes or goes, `-X coremidi` starts again, and restores the connections
+  of the ports that still exist (`Restart` in `JackCoreMidiDriver.mm`). A port that goes away loses
+  its connections, and gets a new number when it comes back.
+- The cloud images of Debian 13, which the Debian template of Lima 2.3.1 uses, run a kernel with no
+  sound: `config.cloud` of the Debian kernel leaves `CONFIG_SOUND` unset. The kernel of the generic
+  images has the ALSA sequencer and `snd-aloop`, a loopback sound card. Its configuration does not
+  set `CONFIG_SND_DUMMY`.
 - RouteMIDI does not see a port of JACK. It is built on JUCE, which opens MIDI ports on Linux
   through the ALSA sequencer only (`juce_Midi_linux.cpp`).
 - Homebrew installs only `jackd` of JACK2 1.9.22. `jack_connect` and `jack_lsp` are not on the
@@ -176,16 +202,12 @@ These facts come from the sources of RtMidi 6.1.0, RouteMIDI 1.0.2, JACK2 1.9.22
 
 ## Open decisions
 
-1. The connections. Proposal: link2midi connects its ports to the ports that its options name, by
-   name or alias. It connects them again when a port comes back
-   (`jack_set_port_registration_callback`). The other choice is a daemon outside link2midi, such as
-   `aj-snapshot`, which Debian 13 packages.
-2. The MIDI bridge on the Pi. Proposal: `-X seq` in the options of `jackd.service`. It is part of
-   jackd, and it keeps the frame of each message. `a2jmidid` is the other choice, as a separate
-   daemon. The change restarts jackd and scsynth.
-3. A tempo command for programs that are not Link peers. Proposal: none in the first version.
+1. The MIDI bridge on the Pi. Proposal: `-X seq` after `-d alsa` in `/etc/default/jackd`. It is
+   part of jackd, and it keeps the frame of each message. `a2jmidid` is the other choice, as a
+   separate daemon. The change restarts jackd and scsynth.
+2. A tempo command for programs that are not Link peers. Proposal: none in the first version.
    Later, if a program needs one, a System Exclusive message with the ID for non-commercial use,
    `F0 7D`, that carries the value of Set Tempo in bytes of 7 bits.
-4. The other direction. A second mode of link2midi, or a second program on `link2midi-core`. It
+3. The other direction. A second mode of link2midi, or a second program on `link2midi-core`. It
    estimates tempo and phase from the arrival times of the clocks, and calls `setTempo`,
    `setIsPlaying` and `forceBeatAtTime` ([protocol.md](protocol.md#the-calls-of-the-library)).
