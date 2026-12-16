@@ -35,6 +35,7 @@ using link2midi::Command;
 using link2midi::MidiEvent;
 using link2midi::MidiMessage;
 using link2midi::Options;
+using link2midi::Program;
 using namespace std::chrono_literals;
 
 constexpr std::uint8_t kTimingClock = 0xF8;
@@ -184,7 +185,7 @@ std::expected<MidiOut, std::string> selectDestinations(const Options &options) {
   for (ItemCount index = 0; index < MIDIGetNumberOfDestinations(); ++index) {
     const MIDIEndpointRef destination = MIDIGetDestination(index);
     const std::string name = displayName(destination);
-    const bool chosen = options.selects(name);
+    const bool chosen = options.selects(std::array{std::string_view{name}});
     if (options.command() == Command::List || chosen) {
       std::println("{} {}", chosen ? "->" : "  ", name);
     }
@@ -257,7 +258,7 @@ int main(int argc, char **argv) {
 #pragma clang unsafe_buffer_usage end
     const std::vector<std::string_view> words{arguments.begin() + 1,
                                               arguments.end()};
-    const auto options = Options::parse(words);
+    const auto options = Options::parse(words, Program::CoreMidi);
     if (!options) {
       std::println(stderr, "{}", options.error());
       return 2;
