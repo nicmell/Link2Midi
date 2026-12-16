@@ -1,0 +1,191 @@
+# link2midi
+
+link2midi is an [Ableton Link](https://www.ableton.com/link/) peer for macOS that sends MIDI beat
+clock to the MIDI destinations of the Mac. A synth or a drum machine that follows MIDI clock then
+plays in time and in phase with every Link app on the local network. SuperCollider joins the same
+session through `LinkClock`, and its patterns land on the same bar lines as the MIDI devices.
+
+```mermaid
+flowchart TB
+    session["Link session<br/>UDP multicast 224.76.78.75:20808, loopback included"]
+    others["Other Link apps<br/>on the local network"]
+    l2m["link2midi<br/>Link 4.1.1 peer<br/>clock k at timeAtBeat(k / 24)<br/>sent 20 ms ahead"]
+    sclang["sclang<br/>LinkClock, Link 3.0.6<br/>patterns with quant: 4<br/>clock ahead by s.latency"]
+    coremidi["CoreMIDI<br/>delivers each event at its timestamp"]
+    scsynth["scsynth<br/>plays each bundle at its timestamp"]
+    devices["Synths and drum machines"]
+    audio["Audio output"]
+    session <-->|timeline, start/stop| l2m
+    session <-->|timeline, start/stop| sclang
+    session <--> others
+    l2m -->|timestamped clock| coremidi -->|F8, FA, FC| devices
+    sclang -->|OSC bundles| scsynth --> audio
+```
+
+[docs/protocol.md](docs/protocol.md) explains Link, its network protocol and MIDI beat clock.
+[docs/implementation.md](docs/implementation.md) explains how link2midi turns one into the other,
+what was measured, and the limits.
+
+## Requirements
+
+- macOS with Xcode. The build and the measurements used macOS 26.6 and Apple clang 21.
+- CMake 3.28 or newer, and Ninja.
+- For SuperCollider: SuperCollider 3.14.
+- For the checks of development only: clang-format and clang-tidy from LLVM 22, and
+  [sclang-lint](https://github.com/nicmell/sclang-lint). The configure takes the LLVM tools from
+  the Qt Creator of the Qt install that `QT_ROOT_DIR` names, such as
+  `/opt/qt/Qt Creator.app/Contents/Resources/libexec/clang/bin`.
+
+## Build
+
+Clone with the submodules. Link and its copy of asio are git submodules.
+
+```sh
+git clone --recurse-submodules https://github.com/nicmell/Link2Midi.git
+cd Link2Midi
+```
+
+In a clone without them, run `git submodule update --init --recursive`.
+
+Build the optimized programs into `build-release/`:
+
+```sh
+cmake --preset release
+cmake --build --preset release
+```
+
+The build writes `build-release/link2midi` and `build-release/clockprobe`.
+
+## Use
+
+List the MIDI destinations of the Mac:
+
+```sh
+./build-release/link2midi --list
+```
+
+Send the clock to each destination whose name contains a text, without regard to case:
+
+```sh
+./build-release/link2midi --dest "Digitakt" --bpm 120
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `--list` | | Prints the destinations, with `->` before the selected ones, and exits. |
+| `--dest NAME` | none | Selects the destinations whose name contains `NAME`. Repeat it for more names. |
+| `--all` | | Selects every destination. |
+| `--bpm BPM` | 120 | Tempo of a new session, from 20 to 999. An existing session keeps its tempo. |
+| `--quantum BEATS` | 4 | Beats per bar. It must equal the quantum of the other peers, and a bar must hold a whole number of clocks (beats × 24). |
+| `--lookahead-ms MS` | 20 | How far ahead the clocks go to CoreMIDI. Above 0, at most 1000. |
+| `--offset-ms MS` | 0 | Sends every message earlier by this time, to make up for a slow device. From -1000 to 1000. |
+
+While link2midi runs, it reads commands on stdin:
+
+| Command | Effect |
+|---|---|
+| Enter | Starts the transport of the session on the first bar line at least 300 ms away, or stops it at once. |
+| `+` or `-` | Raises or lowers the tempo by 1 BPM. |
+| a number | Sets the tempo, from 20 to 999 BPM. |
+| `q`, or Ctrl+D | Sends Stop to the devices that play, and exits. |
+
+Ctrl+C exits without Stop. On a wrong option, link2midi exits with 2. If CoreMIDI fails or no
+destination is selected, it exits with 1.
+
+For another app on the same Mac, turn on an IAC bus in Audio MIDI Setup. Then select the bus as
+the destination.
+
+## SuperCollider
+
+[examples/sync.scd](examples/sync.scd) boots the server and joins the session of link2midi with a
+`LinkClock`. A metronome plays on every beat, in phase with the bar lines of the session. A second
+part plays while the transport of link2midi plays. Run the block in the SuperCollider IDE, or:
+
+```sh
+/Applications/SuperCollider.app/Contents/MacOS/sclang examples/sync.scd
+```
+
+The quantum of the script must equal `--quantum`. Its `~startLead` must equal the 300 ms of
+link2midi. The test `link2midi and the sclang scripts start on the same bar line` checks this.
+[docs/implementation.md](docs/implementation.md#supercollider) explains why.
+
+## Measure
+
+`clockprobe` is a third Link peer. It creates the virtual MIDI destination "Link Probe", and
+listens for OSC on 127.0.0.1:57999. It prints how far each message lands from its own Link grid.
+The messages are the MIDI clock, Start and Stop, and the OSC messages of
+[tools/linkclock-test.scd](tools/linkclock-test.scd). It enables Link after a delay, so that
+link2midi founds the session.
+
+Start the three programs in this order, each in its own terminal:
+
+```sh
+./build-release/clockprobe 40 3
+```
+
+```sh
+./build-release/link2midi --dest "Link Probe" --bpm 120
+```
+
+```sh
+/Applications/SuperCollider.app/Contents/MacOS/sclang tools/linkclock-test.scd
+```
+
+`clockprobe 40 3` runs for 40 seconds and enables Link after 3. Press Enter in link2midi to start
+and stop the transport. When it exits, clockprobe prints its statistics.
+
+## Development
+
+```sh
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev
+```
+
+The `dev` preset builds into `build/`, where clangd finds `compile_commands.json`. Configure
+before the first edit: clangd keeps a wrong command for a file that it opened before
+`build/compile_commands.json` existed.
+
+`cmake --workflow --preset gate` runs every check in `build-gate/`: AddressSanitizer, UBSan and
+hardened libc++, clang-tidy in the build, the unit tests, clang-format of each C++ file,
+`sclang-lint` of each `.scd` file, and `clang-tidy --verify-config`. The first configure of a clone
+sets `core.hooksPath` to `.githooks/`, whose pre-push hook runs the gate.
+
+The checks follow the `project-setup` skill of nick-rules, whose C++ reference gives the reason of
+each setting. These settings are this project's own:
+
+- `misc-include-cleaner.IgnoreHeaders` names the headers of CoreMIDI, CoreFoundation and the
+  POSIX parts of the SDK, the internal headers of libc++, and `catch.hpp`. For the Apple
+  frameworks, the check asked for internal headers such as `MIDIServices.h`, and reported the
+  umbrella header that Apple documents as unused. For the chrono literals it asked for libc++'s
+  `__chrono/duration.h`. All 40 findings on `main.cpp` and `clockprobe.cpp` were of these kinds.
+- `tests/.clang-tidy` turns off `bugprone-chained-comparison`, because each `CHECK` and `REQUIRE`
+  of Catch expands to `Decomposer() <= a == b`: 21 findings, one for each assertion. It turns off
+  `bugprone-unchecked-optional-access`, because the check does not see that a failed
+  `REQUIRE(x.has_value())` ends the test case.
+- `bugprone-unused-return-value.AllowCastToVoid` is on: the code ignores a result with
+  `static_cast<void>` and a comment that gives the reason.
+- The gate builds with 4 jobs, because clang-tidy takes up to 0.9 GB for each file with the
+  headers of Link and asio. On a Mac with 10 cores, the gate builds from clean in 18 s.
+
+| Folder | Content |
+|---|---|
+| `src/` | `link2midi`: `ClockScheduler` and `ClockTiming` in `clock-scheduler.*`, `Options` in `options.*`, and CoreMIDI, the clock thread and the commands on stdin in `main.cpp`. |
+| `tests/` | `link2midi-tests`, with Catch. |
+| `tools/` | `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools. |
+| `examples/` | `sync.scd`, sclang in the session of link2midi. |
+| `external/link` | The Link submodule at the tag `Link-4.1.1`. |
+
+## Dependencies
+
+| Dependency | Folder | License |
+|---|---|---|
+| [Ableton Link](https://github.com/Ableton/link) 4.1.1 | `external/link` | GPL-2.0-or-later, or a commercial license from Ableton |
+| [asio](https://think-async.com/Asio/) 1.38.2, bundled with Link | `external/link/modules/asio-standalone` | BSL-1.0 |
+| [Catch](https://github.com/catchorg/Catch2) 2.13.10, bundled with Link, for the tests only | `external/link/third_party/catch` | BSL-1.0 |
+
+## License
+
+link2midi is free software under the GNU General Public License, version 2 or any later version.
+[LICENSE.md](LICENSE.md) holds the text of version 2. Link, which link2midi compiles in, has the
+same license.
