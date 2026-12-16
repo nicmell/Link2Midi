@@ -1,0 +1,126 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "CMAKE_COMPILE_WARNING_AS_ERROR": true,
+        "CMAKE_OSX_SYSROOT": "macosx",
+        "CMAKE_CXX_FLAGS_DEBUG": "-g -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE -D_GLIBCXX_ASSERTIONS"
+      },
+      "warnings": {
+        "dev": true,
+        "deprecated": true,
+        "uninitialized": true
+      },
+      "errors": {
+        "dev": true,
+        "deprecated": true
+      }
+    },
+    {
+      "name": "lint",
+      "hidden": true,
+      "inherits": "base",
+      "cacheVariables": {
+        "LINK2MIDI_LINT": true,
+        "LINK2MIDI_LLVM_BIN": "$env{QT_ROOT_DIR}/../../Qt Creator.app/Contents/Resources/libexec/clang/bin"
+      }
+    },
+    {
+      "name": "dev",
+      "inherits": "lint",
+      "displayName": "Debug build for development, read by clangd",
+      "binaryDir": "${sourceDir}/build"
+    },
+    {
+      "name": "gate",
+      "inherits": "lint",
+      "displayName": "Every check: sanitizers and clang-tidy",
+      "binaryDir": "${sourceDir}/build-gate",
+      "cacheVariables": {
+        "LINK2MIDI_GATE": true,
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "release",
+      "inherits": "base",
+      "displayName": "Optimized build, for use with devices",
+      "binaryDir": "${sourceDir}/build-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev"
+    },
+    {
+      "name": "gate",
+      "configurePreset": "gate",
+      "jobs": 4
+    },
+    {
+      "name": "release",
+      "configurePreset": "release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
+      }
+    },
+    {
+      "name": "gate",
+      "configurePreset": "gate",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
+      },
+      "environment": {
+        "ASAN_OPTIONS": "halt_on_error=1",
+        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "gate",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "gate"
+        },
+        {
+          "type": "build",
+          "name": "gate"
+        },
+        {
+          "type": "test",
+          "name": "gate"
+        }
+      ]
+    }
+  ]
+}

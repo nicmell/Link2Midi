@@ -1,0 +1,6 @@
+InheritParentConfig: true
+Checks: >
+  -bugprone-chained-comparison,
+  -bugprone-unchecked-optional-access,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-magic-numbers
