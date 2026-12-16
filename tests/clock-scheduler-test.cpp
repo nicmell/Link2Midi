@@ -1,3 +1,4 @@
+#include "allocation-count.hpp"
 #include "clock-scheduler.hpp"
 
 #include <ableton/Link.hpp>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <iterator>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -18,6 +20,7 @@ using link2midi::ClockScheduler;
 using link2midi::ClockTiming;
 using link2midi::MidiEvent;
 using link2midi::MidiMessage;
+using link2midi::tests::allocationsOfThisThread;
 using SessionState = ableton::Link::SessionState;
 using std::chrono::microseconds;
 using namespace std::chrono_literals;
@@ -190,14 +193,15 @@ TEST_CASE("A clock due at the end of a window goes out in the next window") {
   ClockScheduler scheduler{timing(0us)};
   const auto clockTime = session.timeAtBeat(2.0, kQuantum);
 
-  const auto before = scheduler.advance(
-      session, {.begin = clockTime - 20ms, .end = clockTime - 10ms});
-  const auto ending =
-      scheduler.advance(session, {.begin = clockTime - 10ms, .end = clockTime});
-  std::vector<MidiEvent> next;
-  std::ranges::copy(
-      scheduler.advance(session, {.begin = clockTime, .end = clockTime + 10ms}),
-      std::back_inserter(next));
+  const auto before = scheduler.advance(session, {.begin = clockTime - 20ms,
+                                                  .end = clockTime - 10ms}) |
+                      std::ranges::to<std::vector>();
+  const auto ending = scheduler.advance(session, {.begin = clockTime - 10ms,
+                                                  .end = clockTime}) |
+                      std::ranges::to<std::vector>();
+  const auto next = scheduler.advance(session, {.begin = clockTime,
+                                                .end = clockTime + 10ms}) |
+                    std::ranges::to<std::vector>();
 
   CHECK(before.empty());
   CHECK(ending.empty());
@@ -262,4 +266,22 @@ TEST_CASE("A start requested 250 ms before a bar line waits for the next "
 
   CHECK(session.isPlaying());
   CHECK(session.timeForIsPlaying() == session.timeAtBeat(8.0, kQuantum));
+}
+
+TEST_CASE("advance over a window of one second at 999 BPM allocates no "
+          "memory") {
+  const ableton::Link link{999.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  const auto begin = session.timeAtBeat(1.0, kQuantum);
+  auto &allocations = allocationsOfThisThread();
+
+  allocations = {.counting = true, .count = 0};
+  const auto events =
+      scheduler.advance(session, {.begin = begin, .end = begin + 1s});
+  allocations.counting = false;
+
+  // 999 BPM gives 399.6 clocks a second.
+  CHECK(events.size() >= 399);
+  CHECK(allocations.count == 0);
 }

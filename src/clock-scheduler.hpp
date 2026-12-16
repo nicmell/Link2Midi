@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -65,12 +66,12 @@ struct Window {
 /// Start and Stop events.
 class ClockScheduler {
 public:
-  explicit ClockScheduler(const ClockTiming &timing) : m_timing{timing} {}
+  explicit ClockScheduler(const ClockTiming &timing);
 
   /// The events due before the end of the window that no earlier call
   /// returned, in time order. An event due before the window goes at its
-  /// begin.
-  [[nodiscard]] std::vector<MidiEvent>
+  /// begin. The span is valid until the next call.
+  [[nodiscard]] std::span<const MidiEvent>
   advance(const ableton::Link::SessionState &session, Window window);
 
   /// The Stop at now that ends the playback of the device, if it plays.
@@ -92,11 +93,12 @@ private:
                   std::int64_t nextClock);
   [[nodiscard]] std::int64_t
   sendClocks(const ableton::Link::SessionState &session, Window window,
-             std::int64_t nextClock, std::vector<MidiEvent> &events);
+             std::int64_t nextClock);
 
   ClockTiming m_timing;
   std::optional<std::int64_t> m_nextClock;
   std::variant<Stopped, Armed, Playing> m_transport;
+  std::vector<MidiEvent> m_events;
 };
 
 /// Starts the transport of the session on the first bar line at least
