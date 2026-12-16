@@ -21,6 +21,12 @@ TEST_CASE("A tempo that is not a number is rejected") {
   CHECK_FALSE(accepts({"--all", "--bpm", "120x"}));
 }
 
+TEST_CASE("A lookahead of zero or less is rejected") {
+  CHECK(accepts({"--all", "--lookahead-ms", "20"}));
+  CHECK_FALSE(accepts({"--all", "--lookahead-ms", "0"}));
+  CHECK_FALSE(accepts({"--all", "--lookahead-ms", "-5"}));
+}
+
 TEST_CASE("A tempo outside the 20 to 999 BPM of Link is rejected") {
   CHECK_FALSE(accepts({"--all", "--bpm", "19"}));
   CHECK_FALSE(accepts({"--all", "--bpm", "1000"}));

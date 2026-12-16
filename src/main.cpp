@@ -67,7 +67,8 @@ std::string displayName(MIDIEndpointRef endpoint) {
 
 class MidiOut {
 public:
-  static std::expected<MidiOut, std::string> create() {
+  static std::expected<MidiOut, std::string>
+  create(std::chrono::microseconds lookahead) {
     MIDIClientRef client = 0;
     if (const OSStatus status =
             MIDIClientCreate(CFSTR("link2midi"), nullptr, nullptr, &client);
@@ -82,7 +83,7 @@ public:
       return std::unexpected(
           std::format("MIDIOutputPortCreate failed with OSStatus {}", status));
     }
-    return MidiOut{port};
+    return MidiOut{port, lookahead};
   }
 
   void add(MIDIEndpointRef destination) {
@@ -90,6 +91,11 @@ public:
   }
 
   [[nodiscard]] bool empty() const { return m_destinations.empty(); }
+
+  /// The times of the events that go to CoreMIDI at now.
+  [[nodiscard]] link2midi::Window window(std::chrono::microseconds now) const {
+    return {.begin = now, .end = now + m_lookahead};
+  }
 
   void send(const MidiEvent &event, const ableton::Link::Clock &clock) const {
     const MIDITimeStamp when = clock.microsToTicks(event.time);
@@ -108,7 +114,8 @@ public:
   }
 
 private:
-  explicit MidiOut(MIDIPortRef port) : m_port{port} {}
+  MidiOut(MIDIPortRef port, std::chrono::microseconds lookahead)
+      : m_port{port}, m_lookahead{lookahead} {}
 
   void sendWords(std::span<const std::uint32_t> words,
                  MIDITimeStamp when) const {
@@ -125,6 +132,7 @@ private:
   }
 
   MIDIPortRef m_port;
+  std::chrono::microseconds m_lookahead;
   std::vector<MIDIEndpointRef> m_destinations;
 };
 
@@ -138,7 +146,7 @@ void runClock(const ableton::Link &link, const MidiOut &out,
   while (!stop.stop_requested()) {
     const auto now = clock.micros();
     const auto session = link.captureAppSessionState();
-    for (const auto &event : scheduler.advance(session, now)) {
+    for (const auto &event : scheduler.advance(session, out.window(now))) {
       out.send(event, clock);
     }
     std::this_thread::sleep_for(kWakeInterval);
@@ -169,7 +177,7 @@ void handleCommand(ableton::Link &link, std::string_view line, double quantum) {
 }
 
 std::expected<MidiOut, std::string> selectDestinations(const Options &options) {
-  auto out = MidiOut::create();
+  auto out = MidiOut::create(options.lookahead());
   if (!out) {
     return out;
   }

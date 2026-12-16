@@ -23,10 +23,10 @@ using std::chrono::microseconds;
 using namespace std::chrono_literals;
 
 constexpr double kQuantum = 4.0;
+constexpr microseconds kLookahead = 20ms;
 
 ClockTiming timing(microseconds offset) {
-  auto result = ClockTiming::create(
-      {.quantum = kQuantum, .lookahead = 20ms, .offset = offset});
+  auto result = ClockTiming::create({.quantum = kQuantum, .offset = offset});
   REQUIRE(result.has_value());
   return *result;
 }
@@ -39,8 +39,9 @@ std::vector<MidiEvent> run(ClockScheduler &scheduler,
   std::size_t step = 0;
   for (auto now = interval.first; now <= interval.second;
        now += steps[step++ % steps.size()]) {
-    std::ranges::copy(scheduler.advance(session, now),
-                      std::back_inserter(events));
+    std::ranges::copy(
+        scheduler.advance(session, {.begin = now, .end = now + kLookahead}),
+        std::back_inserter(events));
   }
   return events;
 }
@@ -67,24 +68,11 @@ std::vector<MidiEvent> only(const std::vector<MidiEvent> &events,
 } // namespace
 
 TEST_CASE("A quantum of zero beats is rejected") {
-  CHECK_FALSE(
-      ClockTiming::create({.quantum = 0.0, .lookahead = 20ms, .offset = 0us})
-          .has_value());
+  CHECK_FALSE(ClockTiming::create({.quantum = 0.0, .offset = 0us}).has_value());
 }
 
 TEST_CASE("A quantum that is not a whole number of clocks is rejected") {
-  CHECK_FALSE(
-      ClockTiming::create({.quantum = 4.1, .lookahead = 20ms, .offset = 0us})
-          .has_value());
-}
-
-TEST_CASE("A lookahead of zero or less is rejected") {
-  CHECK_FALSE(ClockTiming::create(
-                  {.quantum = kQuantum, .lookahead = 0us, .offset = 0us})
-                  .has_value());
-  CHECK_FALSE(ClockTiming::create(
-                  {.quantum = kQuantum, .lookahead = -5ms, .offset = 0us})
-                  .has_value());
+  CHECK_FALSE(ClockTiming::create({.quantum = 4.1, .offset = 0us}).has_value());
 }
 
 TEST_CASE("Start goes out once, with the clock of the first bar line after "

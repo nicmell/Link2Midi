@@ -2,6 +2,7 @@
 
 #include "clock-scheduler.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <span>
@@ -29,6 +30,10 @@ public:
   [[nodiscard]] Command command() const { return m_command; }
   [[nodiscard]] double bpm() const { return m_bpm; }
   [[nodiscard]] const ClockTiming &timing() const { return m_timing; }
+  /// How far ahead the clock thread gives the events to CoreMIDI.
+  [[nodiscard]] std::chrono::microseconds lookahead() const {
+    return m_lookahead;
+  }
 
   /// Whether --all or a --dest that it contains selects the destination.
   [[nodiscard]] bool selects(std::string_view destinationName) const;
@@ -39,6 +44,7 @@ private:
   Command m_command = Command::Run;
   double m_bpm = 0.0;
   ClockTiming m_timing;
+  std::chrono::microseconds m_lookahead{};
   bool m_allDestinations = false;
   std::vector<std::string> m_destinationNames;
 };

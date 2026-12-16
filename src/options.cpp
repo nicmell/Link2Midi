@@ -37,7 +37,8 @@ constexpr std::string_view kUsage =
 struct UncheckedOptions {
   Command command = Command::Run;
   double bpm = 120.0;
-  UncheckedTiming timing{.quantum = 4.0, .lookahead = 20ms, .offset = 0us};
+  UncheckedTiming timing{.quantum = 4.0, .offset = 0us};
+  microseconds lookahead = 20ms;
   bool allDestinations = false;
   std::vector<std::string> destinationNames;
 };
@@ -100,9 +101,8 @@ std::expected<void, std::string> readValue(UncheckedOptions &options,
   }
   if (name == "--lookahead-ms") {
     return parseMilliseconds(name, value)
-        .transform([&](microseconds lookahead) {
-          options.timing.lookahead = lookahead;
-        });
+        .transform(
+            [&](microseconds lookahead) { options.lookahead = lookahead; });
   }
   return parseMilliseconds(name, value).transform([&](microseconds offset) {
     options.timing.offset = offset;
@@ -135,11 +135,18 @@ Options::parse(std::span<const std::string_view> arguments) {
       }
     }
   }
+  if (unchecked.lookahead <= microseconds::zero()) {
+    return std::unexpected(std::format(
+        "the lookahead must be above 0 ms, not {} ms",
+        std::chrono::duration<double, std::milli>{unchecked.lookahead}
+            .count()));
+  }
   return ClockTiming::create(unchecked.timing)
       .transform([&](ClockTiming timing) {
         Options options{timing};
         options.m_command = unchecked.command;
         options.m_bpm = unchecked.bpm;
+        options.m_lookahead = unchecked.lookahead;
         options.m_allDestinations = unchecked.allDestinations;
         options.m_destinationNames = std::move(unchecked.destinationNames);
         return options;
