@@ -38,8 +38,7 @@ The CoreMIDI program stays, for tests on the Mac.
 - CMake 3.28 or newer, and Ninja.
 - JACK2 and pkgconf, which the build needs for link2midi-jack. On the Mac, install them from
   Homebrew (`brew install jack pkgconf`). The build used JACK 1.9.22 and pkgconf 3.0.1.
-  link2midi-jack needs a running JACK server with a MIDI bridge: `brew services start jack` runs
-  `jackd -X coremidi -d coreaudio`.
+  link2midi-jack needs a running JACK server with a MIDI bridge, as "JACK on the Mac" describes.
 - For SuperCollider: SuperCollider 3.14.
 - For the Linux VM of development: [Lima](https://github.com/lima-vm/lima) and QEMU, from Homebrew
   (`brew install lima qemu`). The VM used Lima 2.3.1 and QEMU 11.1.4.
@@ -68,6 +67,32 @@ cmake --build --preset release
 
 The build writes `build-release/link2midi`, `build-release/link2midi-jack` and
 `build-release/clockprobe`.
+
+## JACK on the Mac
+
+On the Mac, run the JACK server in the synchronous mode, with `-S` before the driver:
+
+```sh
+jackd -S -X coremidi -d coreaudio
+```
+
+The service of Homebrew, `brew services start jack`, runs `jackd -X coremidi -d coreaudio`, in
+the asynchronous mode. In that mode the bridge `-X coremidi` loses or repeats a few clocks
+([docs/implementation.md](docs/implementation.md#the-midi-bridges-of-jack)). To start the server
+at login in the synchronous mode, stop the service of Homebrew and load a copy of it with `-S`:
+
+```sh
+brew services stop jack
+cp /opt/homebrew/opt/jack/homebrew.mxcl.jack.plist ~/Library/LaunchAgents/local.jackd.plist
+plutil -replace Label -string local.jackd ~/Library/LaunchAgents/local.jackd.plist
+plutil -insert ProgramArguments.1 -string -S ~/Library/LaunchAgents/local.jackd.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.jackd.plist
+```
+
+`launchctl bootout gui/$(id -u)/local.jackd` stops it.
+
+When a CoreMIDI device comes or goes, the bridge starts again, and a device that stays connected
+loses the messages of a few cycles. Plug in and unplug devices while the transport is stopped.
 
 ## Use
 
@@ -169,15 +194,15 @@ Start the three programs in this order, each in its own terminal:
 `clockprobe 40 3` runs for 40 seconds and enables Link after 3. Press Enter in link2midi to start
 and stop the transport. When it exits, clockprobe prints its statistics.
 
-To measure link2midi-jack, run it in place of link2midi, with a JACK server that runs
-`-X coremidi`. The bridge shows "Link Probe" to JACK as a port:
+To measure link2midi-jack, run it in place of link2midi, with the JACK server of "JACK on the
+Mac". The bridge shows "Link Probe" to JACK as a port:
 
 ```sh
 ./build-release/link2midi-jack --dest "Link Probe" --bpm 120
 ```
 
-clockprobe then reports a few clocks one period of JACK early. The bridge sends each of them
-twice, early and then on time
+With a server in the asynchronous mode, clockprobe reports a few clocks one period of JACK early.
+The bridge sends each of them twice, early and then on time
 ([docs/implementation.md](docs/implementation.md#the-midi-bridges-of-jack)).
 
 ## Development

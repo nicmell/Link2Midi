@@ -141,9 +141,12 @@ JACK servers of the Mac and of the Lima VM.
 - In the asynchronous mode, the default of `jackd`, the server writes the output of a cycle during
   the next cycle (`ProcessAsync` of JACK2). A message leaves the bridge two periods after the
   start of the cycle in which a client writes it, plus its frame: 42.7 ms on the Pi, with 1024
-  frames at 48 kHz, and 11.6 ms on the Mac, with 256 frames at 44.1 kHz.
-- `-X coremidi` reports these two periods as the playback latency of its ports: 512 frames on the
-  Mac. `-X seq` reports no latency. So on the Pi each message leaves two periods after its time,
+  frames at 48 kHz, and 11.6 ms on the Mac, with 256 frames at 44.1 kHz. In the synchronous mode,
+  `jackd -S`, the server writes the output of a cycle at the end of the cycle, and a message
+  leaves one period after the start of the cycle, plus its frame.
+- `-X coremidi` reports this delay as the playback latency of its ports: 512 frames on the Mac,
+  and 256 frames in the synchronous mode (`Attach` in `JackCoreMidiDriver.mm`). `-X seq` reports
+  no latency. So on the Pi each message leaves two periods after its time,
   and `--offset-ms` must hold these 42.7 ms as well as the delay of the device.
 - The bridges keep the frame of each message. `-X seq` (`linux/alsa/alsa_seqmidi.c`) puts each
   message on a queue of the ALSA sequencer, at the time of its frame plus one period after the
@@ -166,13 +169,14 @@ JACK servers of the Mac and of the Lima VM.
   `coremidi:Link Probe:in1`. JACK finds a port by its name or by an alias
   (`JackPort::NameEquals`).
 - When a CoreMIDI device comes or goes, `-X coremidi` starts again, and restores the connections
-  of the ports that still exist (`Restart` in `JackCoreMidiDriver.mm`). A port that goes away
-  loses its connections, and gets a new number when it comes back.
+  of the ports that still exist (`Restart` in `JackCoreMidiDriver.mm`). While it starts again, it
+  reads no output, so the ports that stay connected lose the messages of a few cycles. A port that
+  goes away loses its connections, and gets a new number when it comes back.
 - The latency callback comes after a new connection takes effect. The server sends it from its
   thread of notifications, after the cycle that switches to the new graph (`ProcessNext` and
   `NotifyGraphReorder` in `JackEngine.cpp`). Until it arrives, the cycles use the old latency. On
-  the Mac, the clocks of the first cycle or two after a connection can leave up to two periods
-  late. With `-X seq` the latency stays 0.
+  the Mac, the clocks of the first cycle or two after a connection can leave late by up to the
+  latency of the bridge. With `-X seq` the latency stays 0.
 - `-X seq` belongs to the ALSA driver, which reads the output of the clients in its `Write`,
   before the server wakes the clients for the next cycle. `-X coremidi` is a slave of the audio
   driver. It reads the output of the clients after the freewheel driver, the first slave, wakes
@@ -181,7 +185,7 @@ JACK servers of the Mac and of the Lima VM.
   that clears its buffer and writes the next cycle before the bridge reads it loses the messages
   of the cycle. The bridge then sends the messages of the next cycle twice: one period early, then
   on time. In the synchronous mode of the server, `jackd -S`, the bridge reads the output after
-  the clients finish the cycle (`ProcessWriteSync`).
+  the clients finish the cycle (`ProcessWriteSync`), and the race does not occur.
 
 ## SuperCollider
 
@@ -236,9 +240,9 @@ the run while the transport played. The JACK server ran `jackd -X coremidi -d co
 | Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. | The probe and sclang moved to 140 BPM. |
 | Stop on Enter, and on `q` while the transport played | Both arrived. | Both arrived, and the port refused no message. |
 
-The frame of an event rounds its time down, so the timestamps of link2midi-jack come early by up to
-one frame: 22.7 µs at 44.1 kHz. The clock 0.93 ms late was already written when the tempo changed,
-and kept the old tempo.
+The frame of an event rounds its time down, by up to one frame, 22.7 µs at 44.1 kHz. So the
+timestamps of link2midi-jack come early. The clock 0.93 ms late was already written when the tempo
+changed, and kept the old tempo.
 
 The two early clocks come from the race of `-X coremidi` in
 [The MIDI bridges of JACK](#the-midi-bridges-of-jack): each went out twice, one period early and
@@ -248,6 +252,25 @@ arrived twice and two never arrived. A test client that writes a counter at fram
 measured the bridge itself: of 10,337 counters in 60 s, the bridge lost 27 and sent 26 twice. A
 device that misses a clock, or counts one twice, plays one clock off the session until the next
 Start.
+
+On 2026-12-17, the same runs of link2midi-jack used a server in the synchronous mode,
+`jackd -S -X coremidi -d coreaudio`. The bridge reported a playback latency of 256 frames.
+
+| Measure | link2midi-jack with `jackd -S` |
+|---|---|
+| MIDI Start against the Link bar line, two starts | +13 and +15 µs |
+| The part of sclang started by `\linkStart` | +0.79 ms from the bar line |
+| Arrival of the MIDI clocks | 1723 clocks: median 13 µs late, p99 48 µs, at most 109 µs |
+| Timestamps of the MIDI clocks | Median 20.7 µs early, from 35.7 to 0.3 µs early |
+| sclang event on each beat, with latency 0 and no server | Mean 0.92 ms late, at most 1.22 ms |
+| Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. |
+| Stop on Enter, and on `q` while the transport played | Both arrived, and the port refused no message. |
+
+In 5 minutes at 100 BPM, of 11,941 clocks, none arrived twice or early, and none was lost. The
+test client sent 10,336 counters in 60 s, and each arrived once, one period after the one before.
+Then a second CoreMIDI destination of the test client came and went, and the bridge started again
+twice. The port that stayed connected lost 3 counters and then 4: 17 and 23 ms of messages. At
+120 BPM, clocks come 20.8 ms apart, so each start of the bridge can lose up to two clocks.
 
 On 2026-12-14, with the code of this repository built by the `release` preset:
 

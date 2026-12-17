@@ -139,8 +139,10 @@ JACK that link2midi-jack relies on are in
   has no MIDI bridge yet. `scsynth.service` needs the server. The server runs in the asynchronous
   mode of JACK2, its default: the `-S` of these options belongs to the ALSA backend, and selects
   samples of 16 bits.
-- The JACK server of the Mac. The Homebrew service runs `jackd -X coremidi -d coreaudio`, at
-  44.1 kHz with a period of 256 frames, 5.8 ms, in the asynchronous mode.
+- The JACK server of the Mac runs `jackd -S -X coremidi -d coreaudio`, at 44.1 kHz with a period
+  of 256 frames, 5.8 ms, in the synchronous mode. In the asynchronous mode of the service of
+  Homebrew, `-X coremidi` loses or repeats a few clocks
+  ([implementation.md](implementation.md#the-midi-bridges-of-jack)).
 - `-X` names a MIDI bridge in two places. `-X seq` is an option of the ALSA backend, and goes after
   `-d alsa` (`JackAlsaDriver.cpp`). `-X coremidi` is an option of the server, and goes before `-d`
   (`Jackdmp.cpp`). The dummy backend has no MIDI bridge.
