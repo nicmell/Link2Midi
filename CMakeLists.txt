@@ -5,6 +5,7 @@ project(link2midi LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 option(LINK2MIDI_LINT "Register the lints of each source file as tests" OFF)
 option(LINK2MIDI_GATE "Run clang-tidy in the build" OFF)
@@ -33,15 +34,17 @@ target_include_directories(link2midi-core PUBLIC src)
 target_link_libraries(link2midi-core PUBLIC Ableton::Link)
 link2midi_checks(link2midi-core)
 
-add_executable(link2midi src/main.cpp)
-target_link_libraries(link2midi PRIVATE
-    link2midi-core "-framework CoreMIDI" "-framework CoreFoundation")
-link2midi_checks(link2midi)
+if(APPLE)
+    add_executable(link2midi src/main.cpp)
+    target_link_libraries(link2midi PRIVATE
+        link2midi-core "-framework CoreMIDI" "-framework CoreFoundation")
+    link2midi_checks(link2midi)
 
-add_executable(clockprobe tools/clockprobe.cpp)
-target_link_libraries(clockprobe PRIVATE
-    link2midi-core "-framework CoreMIDI" "-framework CoreFoundation")
-link2midi_checks(clockprobe)
+    add_executable(clockprobe tools/clockprobe.cpp)
+    target_link_libraries(clockprobe PRIVATE
+        link2midi-core "-framework CoreMIDI" "-framework CoreFoundation")
+    link2midi_checks(clockprobe)
+endif()
 
 add_subdirectory(tests)
 
