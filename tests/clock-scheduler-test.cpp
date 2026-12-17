@@ -1,3 +1,4 @@
+#include "allocation-count.hpp"
 #include "clock-scheduler.hpp"
 
 #include <ableton/Link.hpp>
@@ -8,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <iterator>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -18,15 +20,16 @@ using link2midi::ClockScheduler;
 using link2midi::ClockTiming;
 using link2midi::MidiEvent;
 using link2midi::MidiMessage;
+using link2midi::tests::allocationsOfThisThread;
 using SessionState = ableton::Link::SessionState;
 using std::chrono::microseconds;
 using namespace std::chrono_literals;
 
 constexpr double kQuantum = 4.0;
+constexpr microseconds kLookahead = 20ms;
 
 ClockTiming timing(microseconds offset) {
-  auto result = ClockTiming::create(
-      {.quantum = kQuantum, .lookahead = 20ms, .offset = offset});
+  auto result = ClockTiming::create({.quantum = kQuantum, .offset = offset});
   REQUIRE(result.has_value());
   return *result;
 }
@@ -39,8 +42,9 @@ std::vector<MidiEvent> run(ClockScheduler &scheduler,
   std::size_t step = 0;
   for (auto now = interval.first; now <= interval.second;
        now += steps[step++ % steps.size()]) {
-    std::ranges::copy(scheduler.advance(session, now),
-                      std::back_inserter(events));
+    std::ranges::copy(
+        scheduler.advance(session, {.begin = now, .end = now + kLookahead}),
+        std::back_inserter(events));
   }
   return events;
 }
@@ -67,24 +71,11 @@ std::vector<MidiEvent> only(const std::vector<MidiEvent> &events,
 } // namespace
 
 TEST_CASE("A quantum of zero beats is rejected") {
-  CHECK_FALSE(
-      ClockTiming::create({.quantum = 0.0, .lookahead = 20ms, .offset = 0us})
-          .has_value());
+  CHECK_FALSE(ClockTiming::create({.quantum = 0.0, .offset = 0us}).has_value());
 }
 
 TEST_CASE("A quantum that is not a whole number of clocks is rejected") {
-  CHECK_FALSE(
-      ClockTiming::create({.quantum = 4.1, .lookahead = 20ms, .offset = 0us})
-          .has_value());
-}
-
-TEST_CASE("A lookahead of zero or less is rejected") {
-  CHECK_FALSE(ClockTiming::create(
-                  {.quantum = kQuantum, .lookahead = 0us, .offset = 0us})
-                  .has_value());
-  CHECK_FALSE(ClockTiming::create(
-                  {.quantum = kQuantum, .lookahead = -5ms, .offset = 0us})
-                  .has_value());
+  CHECK_FALSE(ClockTiming::create({.quantum = 4.1, .offset = 0us}).has_value());
 }
 
 TEST_CASE("Start goes out once, with the clock of the first bar line after "
@@ -152,7 +143,8 @@ TEST_CASE("A jump of the timeline while the device plays stops it and starts "
   CHECK(starts.front().time == session.timeAtBeat(8.0, kQuantum));
 }
 
-TEST_CASE("A transport stop goes out at the stop time, earlier by the offset") {
+TEST_CASE("A transport stop goes out in the window that holds its time, "
+          "earlier by the offset") {
   const ableton::Link link{120.0};
   auto session = link.captureAppSessionState();
   ClockScheduler scheduler{timing(5ms)};
@@ -162,11 +154,89 @@ TEST_CASE("A transport stop goes out at the stop time, earlier by the offset") {
               .size() == 1);
 
   session.setIsPlaying(false, session.timeAtBeat(10.0, kQuantum));
-  const auto stops = only(runEveryMillisecond(scheduler, session, 5.001, 6.0),
+  const auto early = only(runEveryMillisecond(scheduler, session, 5.001, 9.9),
+                          MidiMessage::Stop);
+  const auto stops = only(runEveryMillisecond(scheduler, session, 9.901, 10.5),
                           MidiMessage::Stop);
 
+  CHECK(early.empty());
   REQUIRE(stops.size() == 1);
   CHECK(stops.front().time == session.timeAtBeat(10.0, kQuantum) - 5ms);
+}
+
+TEST_CASE("The clocks before a stop inside a window come before it") {
+  const ableton::Link link{120.0};
+  auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
+  REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 7.9),
+               MidiMessage::StartAndClock)
+              .size() == 1);
+
+  session.setIsPlaying(false, session.timeAtBeat(8.0, kQuantum));
+  std::vector<MidiEvent> events;
+  std::ranges::copy(
+      scheduler.advance(session, {.begin = session.timeAtBeat(7.95, kQuantum),
+                                  .end = session.timeAtBeat(8.1, kQuantum)}),
+      std::back_inserter(events));
+
+  const auto stops = only(events, MidiMessage::Stop);
+  REQUIRE(stops.size() == 1);
+  CHECK(stops.front().time == session.timeAtBeat(8.0, kQuantum));
+  CHECK(events.front().message == MidiMessage::Clock);
+  CHECK(std::ranges::is_sorted(events, {}, &MidiEvent::time));
+}
+
+TEST_CASE("A clock due at the end of a window goes out in the next window") {
+  const ableton::Link link{120.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  const auto clockTime = session.timeAtBeat(2.0, kQuantum);
+
+  const auto before = scheduler.advance(session, {.begin = clockTime - 20ms,
+                                                  .end = clockTime - 10ms}) |
+                      std::ranges::to<std::vector>();
+  const auto ending = scheduler.advance(session, {.begin = clockTime - 10ms,
+                                                  .end = clockTime}) |
+                      std::ranges::to<std::vector>();
+  const auto next = scheduler.advance(session, {.begin = clockTime,
+                                                .end = clockTime + 10ms}) |
+                    std::ranges::to<std::vector>();
+
+  CHECK(before.empty());
+  CHECK(ending.empty());
+  REQUIRE(next.size() == 1);
+  CHECK(next.front().time == clockTime);
+}
+
+TEST_CASE("Windows with a gap between them send the clocks of the gap at the "
+          "start of the next window") {
+  const ableton::Link link{120.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  // One period of 1024 frames at 48 kHz. At 120 BPM a clock comes every
+  // 20833 us.
+  constexpr microseconds kPeriod = 21333us;
+  const auto start = session.timeAtBeat(1.0, kQuantum);
+  const auto resume = start + (4 * kPeriod);
+
+  static_cast<void>(
+      scheduler.advance(session, {.begin = start, .end = start + kPeriod}));
+  std::vector<MidiEvent> events;
+  std::ranges::copy(
+      scheduler.advance(session, {.begin = resume, .end = resume + kPeriod}),
+      std::back_inserter(events));
+
+  // The clocks 2, 3 and 4 after beat 1 fall in the gap, and the clock 5 in
+  // the window.
+  REQUIRE(events.size() == 4);
+  CHECK(std::ranges::all_of(events, [](const MidiEvent &event) {
+    return event.message == MidiMessage::Clock;
+  }));
+  CHECK(events[0].time == resume);
+  CHECK(events[1].time == resume);
+  CHECK(events[2].time == resume);
+  CHECK(events[3].time == session.timeAtBeat(1.0 + (5.0 / 24.0), kQuantum));
 }
 
 TEST_CASE("Finishing while the device plays stops it") {
@@ -196,4 +266,22 @@ TEST_CASE("A start requested 250 ms before a bar line waits for the next "
 
   CHECK(session.isPlaying());
   CHECK(session.timeForIsPlaying() == session.timeAtBeat(8.0, kQuantum));
+}
+
+TEST_CASE("advance over a window of one second at 999 BPM allocates no "
+          "memory") {
+  const ableton::Link link{999.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  const auto begin = session.timeAtBeat(1.0, kQuantum);
+  auto &allocations = allocationsOfThisThread();
+
+  allocations = {.counting = true, .count = 0};
+  const auto events =
+      scheduler.advance(session, {.begin = begin, .end = begin + 1s});
+  allocations.counting = false;
+
+  // 999 BPM gives 399.6 clocks a second.
+  CHECK(events.size() >= 399);
+  CHECK(allocations.count == 0);
 }

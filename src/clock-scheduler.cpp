@@ -3,15 +3,18 @@
 #include <ableton/Link.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <format>
 #include <limits>
 #include <optional>
-#include <ratio>
+#include <span>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -30,6 +33,13 @@ constexpr double kClockTolerance = 1e-3;
 
 constexpr double kWholeNumberTolerance = 1e-9;
 
+constexpr std::size_t kEventCapacity = 512;
+
+constexpr std::array<std::uint8_t, 1> kClockBytes{0xF8};
+// A receiver counts the first clock after Start as the first of the song.
+constexpr std::array<std::uint8_t, 2> kStartAndClockBytes{0xFA, 0xF8};
+constexpr std::array<std::uint8_t, 1> kStopBytes{0xFC};
+
 std::int64_t ceilToMultiple(std::int64_t value, std::int64_t step) {
   const auto remainder = ((value % step) + step) % step;
   return remainder == 0 ? value : value + (step - remainder);
@@ -40,6 +50,18 @@ double beatOfClock(std::int64_t clock) {
 }
 
 } // namespace
+
+std::span<const std::uint8_t> statusBytes(MidiMessage message) {
+  switch (message) {
+  case MidiMessage::Clock:
+    return kClockBytes;
+  case MidiMessage::StartAndClock:
+    return kStartAndClockBytes;
+  case MidiMessage::Stop:
+    return kStopBytes;
+  }
+  std::unreachable();
+}
 
 std::expected<ClockTiming, std::string>
 ClockTiming::create(const UncheckedTiming &timing) {
@@ -54,34 +76,38 @@ ClockTiming::create(const UncheckedTiming &timing) {
         "number of MIDI clocks, 24 per beat, not {}",
         timing.quantum));
   }
-  if (timing.lookahead <= microseconds::zero()) {
-    return std::unexpected(std::format(
-        "the lookahead must be above 0 ms, not {} ms",
-        std::chrono::duration<double, std::milli>{timing.lookahead}.count()));
-  }
   return ClockTiming{timing, std::llround(clocks)};
 }
 
-std::vector<MidiEvent>
+ClockScheduler::ClockScheduler(const ClockTiming &timing) : m_timing{timing} {
+  m_events.reserve(kEventCapacity);
+}
+
+std::span<const MidiEvent>
 ClockScheduler::advance(const ableton::Link::SessionState &session,
-                        microseconds now) {
-  std::vector<MidiEvent> events;
+                        Window window) {
+  m_events.clear();
   std::int64_t nextClock = 0;
-  if (m_nextClock.has_value() && onGrid(session, now, *m_nextClock)) {
+  if (m_nextClock.has_value() && onGrid(session, window, *m_nextClock)) {
     nextClock = *m_nextClock;
   } else {
-    const double beatNow =
-        session.beatAtTime(now + m_timing.offset(), m_timing.quantum());
+    const double beatNow = session.beatAtTime(window.begin + m_timing.offset(),
+                                              m_timing.quantum());
     nextClock =
         static_cast<std::int64_t>(std::floor(beatNow * kClocksPerBeat)) + 1;
     if (std::holds_alternative<Playing>(m_transport)) {
-      events.push_back({.message = MidiMessage::Stop, .time = now});
+      m_events.push_back({.message = MidiMessage::Stop, .time = window.begin});
     }
     m_transport = Stopped{};
   }
-  followTransport(session, now, nextClock, events);
-  m_nextClock = sendClocks(session, now, nextClock, events);
-  return events;
+  const auto stop = followTransport(session, window, nextClock);
+  m_nextClock = sendClocks(session, window, nextClock);
+  if (stop.has_value()) {
+    m_events.insert(
+        std::ranges::lower_bound(m_events, stop->time, {}, &MidiEvent::time),
+        *stop);
+  }
+  return m_events;
 }
 
 std::optional<MidiEvent> ClockScheduler::finish(microseconds now) {
@@ -93,31 +119,35 @@ std::optional<MidiEvent> ClockScheduler::finish(microseconds now) {
 }
 
 bool ClockScheduler::onGrid(const ableton::Link::SessionState &session,
-                            microseconds now, std::int64_t nextClock) const {
+                            Window window, std::int64_t nextClock) const {
   const double quantum = m_timing.quantum();
-  const double beatNow = session.beatAtTime(now + m_timing.offset(), quantum);
-  const double beatHorizon = session.beatAtTime(
-      now + m_timing.lookahead() + m_timing.offset(), quantum);
+  const double beatNow =
+      session.beatAtTime(window.begin + m_timing.offset(), quantum);
+  const double beatHorizon =
+      session.beatAtTime(window.end + m_timing.offset(), quantum);
   const double lead = beatOfClock(nextClock) - beatNow;
   return lead >= -kJumpTolerance &&
          lead <= beatHorizon - beatNow + kJumpTolerance;
 }
 
-void ClockScheduler::followTransport(const ableton::Link::SessionState &session,
-                                     microseconds now, std::int64_t nextClock,
-                                     std::vector<MidiEvent> &events) {
+std::optional<MidiEvent>
+ClockScheduler::followTransport(const ableton::Link::SessionState &session,
+                                Window window, std::int64_t nextClock) {
   if (!session.isPlaying()) {
-    if (std::holds_alternative<Playing>(m_transport)) {
-      events.push_back(
-          {.message = MidiMessage::Stop,
-           .time =
-               std::max(session.timeForIsPlaying() - m_timing.offset(), now)});
+    if (!std::holds_alternative<Playing>(m_transport)) {
+      m_transport = Stopped{};
+      return std::nullopt;
+    }
+    const auto stopTime = session.timeForIsPlaying() - m_timing.offset();
+    if (stopTime >= window.end) {
+      return std::nullopt;
     }
     m_transport = Stopped{};
-    return;
+    return MidiEvent{.message = MidiMessage::Stop,
+                     .time = std::max(stopTime, window.begin)};
   }
   if (!std::holds_alternative<Stopped>(m_transport)) {
-    return;
+    return std::nullopt;
   }
   const double startBeat =
       session.beatAtTime(session.timeForIsPlaying(), m_timing.quantum());
@@ -126,25 +156,24 @@ void ClockScheduler::followTransport(const ableton::Link::SessionState &session,
   m_transport = Armed{.startClock = std::max(
                           ceilToMultiple(startClock, m_timing.clocksPerBar()),
                           ceilToMultiple(nextClock, m_timing.clocksPerBar()))};
+  return std::nullopt;
 }
 
 std::int64_t
 ClockScheduler::sendClocks(const ableton::Link::SessionState &session,
-                           microseconds now, std::int64_t nextClock,
-                           std::vector<MidiEvent> &events) {
-  const auto horizon = now + m_timing.lookahead();
+                           Window window, std::int64_t nextClock) {
   for (;; ++nextClock) {
     const auto sendTime =
         session.timeAtBeat(beatOfClock(nextClock), m_timing.quantum()) -
         m_timing.offset();
-    if (sendTime > horizon) {
+    if (sendTime >= window.end) {
       return nextClock;
     }
     const auto *armed = std::get_if<Armed>(&m_transport);
     const bool starts = armed != nullptr && armed->startClock == nextClock;
-    events.push_back(
+    m_events.push_back(
         {.message = starts ? MidiMessage::StartAndClock : MidiMessage::Clock,
-         .time = std::max(sendTime, now)});
+         .time = std::max(sendTime, window.begin)});
     if (starts) {
       m_transport = Playing{};
     }

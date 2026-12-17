@@ -1,8 +1,10 @@
 # How link2midi works
 
-link2midi is a Link peer that turns the timeline of the session into MIDI clock for the devices of
-the Mac. [protocol.md](protocol.md) describes Link and MIDI beat clock. This file describes the
-bridge between them, the SuperCollider side, the measurements and the limits.
+link2midi is a Link peer that turns the timeline of the session into MIDI clock. Two programs share
+the code: `link2midi` sends the clock to the destinations of CoreMIDI on the Mac, and
+`link2midi-jack` writes it to a MIDI port of JACK, on the Mac and on Linux.
+[protocol.md](protocol.md) describes Link and MIDI beat clock. This file describes the bridge
+between them, the SuperCollider side, the measurements and the limits.
 
 ## From Link to MIDI clock
 
@@ -28,27 +30,30 @@ The rules:
   300 ms away, `kStartLead`. Every peer then gets the new state before the bar line.
 - Stop goes out at `timeForIsPlaying()`. If that time is past, Stop goes out at once.
 - The clock runs while the session is stopped, so the device knows the tempo when Start arrives.
-- A change of tempo needs no code: the next clocks follow the new timeline. The clocks that CoreMIDI
-  already holds, at most 20 ms of them, keep the old tempo.
-- Every event goes to CoreMIDI with its exact time, 20 ms ahead (`--lookahead-ms`). `--offset-ms`
-  takes a fixed time off every timestamp, to make up for a slow device.
+- A change of tempo needs no code: the next clocks follow the new timeline. The clocks that already
+  left the program keep the old tempo: at most 20 ms of them in CoreMIDI, and at most one cycle
+  and the playback latency in JACK.
+- link2midi gives every event to CoreMIDI with its exact time, 20 ms ahead (`--lookahead-ms`).
+  link2midi-jack writes every event at the frame of its time, in the cycle whose output leaves the
+  bridge at that time. `--offset-ms` takes a fixed time off the time of every event, to make up
+  for a slow device.
 
 ## The clock thread
 
-`runClock` in `src/main.cpp` runs on its own thread, with the quality of service
+In link2midi, `runClock` in `src/main.cpp` runs on its own thread, with the quality of service
 `USER_INTERACTIVE`. Every millisecond it reads the session with `captureAppSessionState()`, asks
-`ClockScheduler::advance` for the events that are due, and gives them to CoreMIDI. CoreMIDI holds
-an event with a future timestamp and sends it on time. A late wake-up of the thread does not
-delay it.
+`ClockScheduler::advance` for the events from now to now plus the lookahead, and gives them to
+CoreMIDI. CoreMIDI holds an event with a future timestamp and sends it on time. A late wake-up of
+the thread does not delay it.
 
 The timestamp of CoreMIDI is in units of `mach_absolute_time`, the clock of Link on macOS. The
 conversion is `clock.microsToTicks(t)`. link2midi sends with `MIDISendEventList`, the API of
 Universal MIDI Packets. The macOS 26 SDK marks the older `MIDISend` as to be deprecated. Each
 MIDI 1.0 system message travels as one UMP word of message type 1, group 0.
 
-The main thread reads the commands on stdin and commits each change with
-`commitAppSessionState()`. On `q` or at the end of stdin, it stops the clock thread, which sends
-Stop to a device that plays.
+The main thread reads the commands on stdin with `readCommands` of `src/session.cpp`, which
+link2midi-jack shares, and commits each change with `commitAppSessionState()`. On `q` or at the
+end of stdin, it stops the clock thread, which sends Stop to a device that plays.
 
 ## The scheduler
 
@@ -67,19 +72,120 @@ stateDiagram-v2
     Playing --> Stopped: quit, FC at once
 ```
 
+Each call of `advance` gets a window of host times, from its begin up to its end, and returns the
+events due before the end that no earlier call returned, in time order. An event due before the
+window goes at its begin. link2midi passes the window from now to now plus the lookahead, and
+link2midi-jack the window of a cycle. `advance` writes the events to a buffer that the
+constructor reserves, and returns a view of it. So it allocates no memory, as the process
+callback of JACK requires, and a test counts the allocations of a call.
+
 Each call of `advance` does three steps:
 
-1. It compares the next clock with the beat now. If the timeline moved by more than 0.25 beat, the
-   count starts again from the next clock, and a device that plays gets Stop. The timeline moves
-   when link2midi joins a session, or when a peer calls `forceBeatAtTime`.
+1. It compares the next clock with the beat at the begin of the window. If the timeline moved by
+   more than 0.25 beat, the count starts again from the next clock, and a device that plays gets
+   Stop. The timeline moves when link2midi joins a session, or when a peer calls
+   `forceBeatAtTime`.
 2. If the session plays and the device is stopped, it arms Start on the first bar line after
-   `timeForIsPlaying()`. The start is never before the next clock. If the session is stopped, it
-   sends Stop to a device that plays.
-3. It sends each clock whose time, less the offset, falls before now plus the lookahead.
+   `timeForIsPlaying()`. The start is never before the next clock. If the session stopped and the
+   device plays, Stop waits for the window that holds `timeForIsPlaying()` less the offset, and
+   goes among the clocks of that window in time order. If the session plays again before that
+   window, Stop does not go out: for the devices, the session never stopped.
+3. It sends each clock whose time, less the offset, falls before the end of the window.
 
 `ClockTiming::create` and `Options::parse` check the command line once, at the start. They refuse
 a quantum whose bar is not a whole number of clocks. With `--quantum 4.1`, a bar holds 98.4 clocks,
 and a count of 98 clocks lasts 4.083 beats: Start would miss the bar lines of Link.
+
+## link2midi-jack
+
+`src/jack-main.cpp` opens the client `link2midi` of JACK, with the MIDI output port `clock_out`. It
+does not start a server (`JackNoStartServer`). At the start, `jack_get_time` and the clock of Link
+must agree within 1 ms, or link2midi-jack exits with 1: the times of JACK go to `beatAtTime` of
+Link as they are.
+
+JACK calls the process callback once in each cycle, in its realtime thread. `jack_get_cycle_times`
+gives the host times of the start of the cycle and of the start of the next cycle. A message that
+the client writes in a cycle leaves the bridge later by the playback latency L of `clock_out`. So
+the cycle covers the window from start + L to next + L, and the callback asks `advance` for the
+events of that window. `frameOf` in `src/jack-cycle.cpp` puts the event at time t on frame
+(t − start − L) × n / (next − start), rounded down, where n is the number of frames in the cycle.
+The latency callback keeps the playback latency of the port, the maximum of its range, in an
+atomic.
+
+The process callback calls only `jack_port_get_buffer`, `jack_midi_clear_buffer`,
+`jack_get_cycle_times`, `captureAudioSessionState`, `advance` and `jack_midi_event_write`, and
+atomic operations. It takes no lock, makes no allocation and does no I/O. `StartAndClock` becomes
+two events at the same frame, FA then F8, because `-X seq` reads one message from each event.
+`jack_midi_event_write` refuses an event at a frame past the cycle, or before the previous event
+of the cycle. link2midi-jack counts the refused messages and prints the count when it exits.
+
+A thread of link2midi-jack connects `clock_out` to the MIDI inputs of the other clients that
+`--dest` or `--all` selects, by the name or an alias of the port. It connects them at the start,
+and again when a selected port registers, for example when a device comes back. The registration
+callback only queues the port. It runs in the thread that answers the notifications of JACK,
+where a request to the server can wait for a notification to itself. A connection that exists
+counts as a success. A connection that someone removes stays removed until the port registers
+again.
+
+On `q` or at the end of stdin, the next cycle writes the Stop of `finish` at frame 0. The main
+thread then waits for two more cycles, at most 1 s, because the bridge takes the output of a cycle
+during the next one. Then the client deactivates and closes. If the server goes away, the shutdown
+callback writes a fixed message with `write(2)` and sets a flag, because JACK calls it as an
+asynchronous signal handler. At `q`, link2midi-jack then exits with 1, without the Stop.
+
+## The MIDI bridges of JACK
+
+link2midi-jack relies on these facts. They come from the sources of JACK2 1.9.22, and from the
+JACK servers of the Mac and of the Lima VM.
+
+- In the asynchronous mode, the default of `jackd`, the server writes the output of a cycle during
+  the next cycle (`ProcessAsync` of JACK2). A message leaves the bridge two periods after the
+  start of the cycle in which a client writes it, plus its frame: 42.7 ms on the Pi, with 1024
+  frames at 48 kHz, and 11.6 ms on the Mac, with 256 frames at 44.1 kHz. In the synchronous mode,
+  `jackd -S`, the server writes the output of a cycle at the end of the cycle, and a message
+  leaves one period after the start of the cycle, plus its frame.
+- `-X coremidi` reports this delay as the playback latency of its ports: 512 frames on the Mac,
+  and 256 frames in the synchronous mode (`Attach` in `JackCoreMidiDriver.mm`). `-X seq` reports
+  no latency. So on the Pi each message leaves two periods after its time,
+  and `--offset-ms` must hold these 42.7 ms as well as the delay of the device.
+- The bridges keep the frame of each message. `-X seq` (`linux/alsa/alsa_seqmidi.c`) puts each
+  message on a queue of the ALSA sequencer, at the time of its frame plus one period after the
+  cycle in which the bridge writes it (`snd_seq_ev_schedule_real`). The kernel of the Pi runs the
+  queues on its high-resolution timer (`CONFIG_SND_SEQ_HRTIMER_DEFAULT=y`). `-X coremidi`
+  (`macosx/coremidi/JackCoreMidiOutputPort.mm`) gives CoreMIDI a timestamp for each message, by
+  the same rule.
+- `-X seq` reads one MIDI message from each event of JACK. It encodes the first message of the
+  event (`snd_midi_event_encode`) and drops the rest of the bytes.
+- JACK and Link read the same clock. On Linux, both read `CLOCK_MONOTONIC_RAW`: JACK through its
+  default clock source (`JackLinuxTime.c`), and Link through `platforms/Config.hpp`. On macOS,
+  both read `mach_absolute_time`, and on the Mac `jack_get_time` and Link agreed to the
+  microsecond.
+- The bridges give the ports of the devices numbers, in the order in which they find them.
+  `-X seq` names them `system:midi_playback_N` and `system:midi_capture_N`, with the name of the
+  ALSA client in two aliases. The aliases take the direction of the ALSA port: in the VM,
+  `system:midi_playback_1` has the aliases `alsa_pcm:Midi-Through/midi_capture_1` and
+  `Midi-Through:midi/capture_1`. `-X coremidi` names them `system_midi:playback_N` and
+  `system_midi:capture_N`, with the name of the CoreMIDI endpoint in an alias, such as
+  `coremidi:Link Probe:in1`. JACK finds a port by its name or by an alias
+  (`JackPort::NameEquals`).
+- When a CoreMIDI device comes or goes, `-X coremidi` starts again, and restores the connections
+  of the ports that still exist (`Restart` in `JackCoreMidiDriver.mm`). While it starts again, it
+  reads no output, so the ports that stay connected lose the messages of a few cycles. A port that
+  goes away loses its connections, and gets a new number when it comes back.
+- The latency callback comes after a new connection takes effect. The server sends it from its
+  thread of notifications, after the cycle that switches to the new graph (`ProcessNext` and
+  `NotifyGraphReorder` in `JackEngine.cpp`). Until it arrives, the cycles use the old latency. On
+  the Mac, the clocks of the first cycle or two after a connection can leave late by up to the
+  latency of the bridge. With `-X seq` the latency stays 0.
+- `-X seq` belongs to the ALSA driver, which reads the output of the clients in its `Write`,
+  before the server wakes the clients for the next cycle. `-X coremidi` is a slave of the audio
+  driver. It reads the output of the clients after the freewheel driver, the first slave, wakes
+  them for the next cycle (`ProcessGraphAsyncMaster` in `JackAudioDriver.cpp`, `ProcessReadAsync`
+  in `JackMidiDriver.cpp`), and it reads the buffer of the port of the client itself. A client
+  that clears its buffer and writes the next cycle before the bridge reads it loses the messages
+  of the cycle. The bridge then sends the messages of the next cycle twice: one period early, then
+  on time. In the synchronous mode of the server, `jackd -S`, the bridge reads the output after
+  the clients finish the cycle (`ProcessWriteSync`), and the race does not occur.
 
 ## SuperCollider
 
@@ -111,12 +217,63 @@ link2midi instead: the first bar line at least `~startLead` (0.3 s) after the re
 
 ## Measurements
 
-The measurements come from real processes on a Mac with macOS 26.6: link2midi, sclang 3.14.1 and
-`clockprobe`. `clockprobe` is a third Link peer with a virtual MIDI destination. For each message,
-it computes the distance from its own Link grid. sclang sends it an OSC message on each beat. The
-receive block of CoreMIDI only stamps the arrival of each MIDI message and queues it, without a
-lock. Another thread of the probe measures and prints, so the work of the probe does not delay the
-next packets.
+The measurements come from real processes on a Mac with macOS 26.6: link2midi or link2midi-jack,
+sclang 3.14.1 and `clockprobe`. `clockprobe` is a third Link peer with a virtual MIDI destination.
+For each message, it computes the distance from its own Link grid. sclang sends it an OSC message
+on each beat. The receive block of CoreMIDI only stamps the arrival of each MIDI message and
+queues it, without a lock. Another thread of the probe measures and prints, so the work of the
+probe does not delay the next packets.
+
+On 2026-12-16, with the code of this repository after the changes for JACK, built by the
+`release` preset, clockprobe and sclang ran with each program in turn. In each run, Enter started
+the transport, `140` set the tempo, Enter stopped and started the transport again, and `q` ended
+the run while the transport played. The JACK server ran `jackd -X coremidi -d coreaudio`, at
+44.1 kHz with periods of 256 frames.
+
+| Measure | link2midi | link2midi-jack |
+|---|---|---|
+| MIDI Start against the Link bar line, two starts | +23 and +24 µs | +8 and +24 µs |
+| The part of sclang started by `\linkStart` | +1.05 ms from the bar line | +0.08 ms from the bar line |
+| Arrival of the MIDI clocks | 1721 clocks: median 24 µs late, p99 35 µs, at most 52 µs | 1724 clocks: median 10 µs late, p99 31 µs. One clock arrived 0.93 ms late at the change of tempo, and two arrived 5.8 ms early. |
+| Timestamps of the MIDI clocks | From 3.6 to 0.3 µs early | Median 16.7 µs early, p99 2.3 µs early, except the three clocks above |
+| sclang event on each beat, with latency 0 and no server | Mean 0.67 ms late, at most 1.06 ms | Mean 0.54 ms late, at most 1.07 ms |
+| Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. | The probe and sclang moved to 140 BPM. |
+| Stop on Enter, and on `q` while the transport played | Both arrived. | Both arrived, and the port refused no message. |
+
+The frame of an event rounds its time down, by up to one frame, 22.7 µs at 44.1 kHz. So the
+timestamps of link2midi-jack come early. The clock 0.93 ms late was already written when the tempo
+changed, and kept the old tempo.
+
+The two early clocks come from the race of `-X coremidi` in
+[The MIDI bridges of JACK](#the-midi-bridges-of-jack): each went out twice, one period early and
+then on time. Two longer runs of link2midi-jack at 100 BPM, with a copy of clockprobe that counts
+the clocks that arrive twice or never, measured the rate. In 7 minutes, of 16,680 clocks, one
+arrived twice and two never arrived. A test client that writes a counter at frame 0 of every cycle
+measured the bridge itself: of 10,337 counters in 60 s, the bridge lost 27 and sent 26 twice. A
+device that misses a clock, or counts one twice, plays one clock off the session until the next
+Start. On 2026-12-17, the same runs went with a program that prints the notifications of CoreMIDI.
+In 120 s, the test client saw 3 counters lost and the next ones sent twice. In 5 minutes at
+200 BPM, link2midi-jack lost one clock and sent one twice. Neither run had a change of the setup
+of CoreMIDI after its start, so no start of the bridge caused these losses.
+
+On 2026-12-17, the same runs of link2midi-jack used a server in the synchronous mode,
+`jackd -S -X coremidi -d coreaudio`. The bridge reported a playback latency of 256 frames.
+
+| Measure | link2midi-jack with `jackd -S` |
+|---|---|
+| MIDI Start against the Link bar line, two starts | +13 and +15 µs |
+| The part of sclang started by `\linkStart` | +0.79 ms from the bar line |
+| Arrival of the MIDI clocks | 1723 clocks: median 13 µs late, p99 48 µs, at most 109 µs |
+| Timestamps of the MIDI clocks | Median 20.7 µs early, from 35.7 to 0.3 µs early |
+| sclang event on each beat, with latency 0 and no server | Mean 0.92 ms late, at most 1.22 ms |
+| Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. |
+| Stop on Enter, and on `q` while the transport played | Both arrived, and the port refused no message. |
+
+In 5 minutes at 100 BPM, of 11,941 clocks, none arrived twice or early, and none was lost. The
+test client sent 10,336 counters in 60 s, and each arrived once, one period after the one before.
+Then a second CoreMIDI destination of the test client came and went, and the bridge started again
+twice. The port that stayed connected lost 3 counters and then 4: 17 and 23 ms of messages. At
+120 BPM, clocks come 20.8 ms apart, so each start of the bridge can lose up to two clocks.
 
 On 2026-12-14, with the code of this repository built by the `release` preset:
 
@@ -155,10 +312,10 @@ in a few edge cases of the session.
 - Latency of the devices. Link aligns the moment of the sound, MIDI clock only the moment of the
   clock. Each synth sounds with its own delay after the clock. To measure it, record the click of a
   Link app and the synth together. Then set the delay with `--offset-ms`. The value holds for every
-  destination: for different delays, run one link2midi for each device.
+  destination: for different delays, run one program for each device.
 - Changes of tempo. A device computes the tempo from the time between the clocks and usually
-  smooths it. It follows a change with a delay that depends on the model. The clocks that CoreMIDI
-  already holds, at most 20 ms of them, keep the old tempo.
+  smooths it. It follows a change with a delay that depends on the model. The clocks that already
+  left link2midi keep the old tempo.
 - Jumps of the timeline. The count jumps when link2midi joins an existing session, or when a peer
   calls `forceBeatAtTime`. Up to 0.25 beat, link2midi catches up: it sends the missing clocks at
   once, or it waits. Over 0.25 beat, it stops the device and starts it again on the next bar line.
