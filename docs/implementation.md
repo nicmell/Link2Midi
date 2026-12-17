@@ -251,7 +251,10 @@ the clocks that arrive twice or never, measured the rate. In 7 minutes, of 16,68
 arrived twice and two never arrived. A test client that writes a counter at frame 0 of every cycle
 measured the bridge itself: of 10,337 counters in 60 s, the bridge lost 27 and sent 26 twice. A
 device that misses a clock, or counts one twice, plays one clock off the session until the next
-Start.
+Start. On 2026-12-17, the same runs went with a program that prints the notifications of CoreMIDI.
+In 120 s, the test client saw 3 counters lost and the next ones sent twice. In 5 minutes at
+200 BPM, link2midi-jack lost one clock and sent one twice. Neither run had a change of the setup
+of CoreMIDI after its start, so no start of the bridge caused these losses.
 
 On 2026-12-17, the same runs of link2midi-jack used a server in the synchronous mode,
 `jackd -S -X coremidi -d coreaudio`. The bridge reported a playback latency of 256 frames.
