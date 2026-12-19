@@ -14,7 +14,9 @@ Done: link2midi-jack writes each clock at the frame of its time, and connects it
 ports that its options name ([README.md](../README.md#use),
 [implementation.md](implementation.md#link2midi-jack)). A Lima VM on the Mac builds it and runs
 its tests on Debian 13 for arm64, with the MIDI bridge of the Pi
-([README.md](../README.md#linux)). The Pi serves for the measurements and the final tests.
+([README.md](../README.md#linux)). The Pi serves for the measurements and the final tests. On the
+Pi, the server runs the bridge `-X seq`, and link2midi-jack sends the clock through the USB-MIDI
+adapter to the metronome ([implementation.md](implementation.md#on-the-pi)).
 
 1. A service. On the Pi, link2midi runs as a systemd unit, with no terminal. It starts at boot
    after the JACK server, and it sends Stop to the devices when systemd stops it.
@@ -83,6 +85,16 @@ For link2midi, this means:
   clock before the first `F8`.
 - Link takes a tempo from 20 to 999 BPM, so the session cannot follow the pot below 20 BPM.
 
+## The USB-MIDI adapter
+
+The Pi reaches the metronome through a cheap adapter, "USB MIDI Interface", with the USB id
+`fc02:0101`. It loses the second of two messages that reach it less than 1 ms apart
+([implementation.md](implementation.md#on-the-pi)). With it, each Start loses the clock of its bar.
+No better adapter is at hand.
+
+Decided on 2026-12-19: link2midi-jack keeps at least 2 ms between two messages. In the
+measurements, 1 ms was enough.
+
 ## Control over MIDI
 
 The control port reads three messages. Each command takes effect at its command time: the time of
@@ -135,10 +147,14 @@ JACK that link2midi-jack relies on are in
 [implementation.md](implementation.md#the-midi-bridges-of-jack).
 
 - The JACK server of the Pi. `jackd.service` runs JACK2 1.9.22 with a period of 1024 frames at
-  48 kHz, 21.3 ms (`-p1024 -n 3` in `/etc/default/jackd`). Its options have no `-X`, so the server
-  has no MIDI bridge yet. `scsynth.service` needs the server. The server runs in the asynchronous
-  mode of JACK2, its default: the `-S` of these options belongs to the ALSA backend, and selects
-  samples of 16 bits.
+  48 kHz, 21.3 ms, and the MIDI bridge `-X seq` (`-p1024 -n 3` and `-X seq` in
+  `/etc/default/jackd`, since 2026-12-17). `scsynth.service` needs the server. The server runs in
+  the asynchronous mode of JACK2, its default: the `-S` of these options belongs to the ALSA
+  backend, and selects samples of 16 bits.
+- After the boot of 2026-12-18, `jackd` failed at each start for a day, and systemd started it
+  again 17,911 times. The kernel refused to open the sound card, a HiFiBerry DAC8x, with `EINVAL`,
+  and logged nothing. No package, kernel, firmware or overlay had changed. A reboot on 2026-12-19
+  ended it. The cause is unknown.
 - The JACK server of the Mac runs `jackd -S -X coremidi -d coreaudio`, at 44.1 kHz with a period
   of 256 frames, 5.8 ms, in the synchronous mode. In the asynchronous mode of the service of
   Homebrew, `-X coremidi` loses or repeats a few clocks
@@ -173,12 +189,9 @@ JACK that link2midi-jack relies on are in
 
 ## Open decisions
 
-1. The MIDI bridge on the Pi. Proposal: `-X seq` after `-d alsa` in `/etc/default/jackd`. It is
-   part of jackd, and it keeps the frame of each message. `a2jmidid` is the other choice, as a
-   separate daemon. The change restarts jackd and scsynth.
-2. A tempo command for programs that are not Link peers. Proposal: none in the first version.
+1. A tempo command for programs that are not Link peers. Proposal: none in the first version.
    Later, if a program needs one, a System Exclusive message with the ID for non-commercial use,
    `F0 7D`, that carries the value of Set Tempo in bytes of 7 bits.
-3. The other direction. A second mode of link2midi, or a second program on `link2midi-core`. It
+2. The other direction. A second mode of link2midi, or a second program on `link2midi-core`. It
    estimates tempo and phase from the arrival times of the clocks, and calls `setTempo`,
    `setIsPlaying` and `forceBeatAtTime` ([protocol.md](protocol.md#the-calls-of-the-library)).

@@ -302,7 +302,44 @@ Earlier, with the same scheduling in the single file `link2midi.cpp` and Link 4.
 
 The delay of sclang with latency 0 comes from the scheduler of the language and from UDP. With
 `latency_(s.latency)` the server plays each bundle at its timestamp, and that delay does not reach
-the audio. Nobody measured the audio of scsynth, or a hardware device.
+the audio. Nobody measured the audio of scsynth, or the timing of a hardware device.
+
+### On the Pi
+
+On 2026-12-19, link2midi-jack ran on the Pi 5, built by the `linux-release` preset. The JACK server
+ran `-X seq` in the asynchronous mode, with periods of 1024 frames at 48 kHz. The clock port went to
+the USB-MIDI adapter of the setup, "USB MIDI Interface" with the USB id `fc02:0101`, and on to the
+metronome in IN mode. The thru of the metronome sent each message back through the adapter.
+`aseqdump` printed each message that came back, and a script stamped the time of its arrival.
+
+| Measure | Result |
+|---|---|
+| Messages back, in two runs at 120 BPM with four starts | 1335 clocks, 4 Starts and 4 Stops |
+| Time between two clocks | Median 20.81 ms |
+| The clock of the start bar | Lost at each of the 4 starts. "Midi Through" got it each time. |
+
+So link2midi-jack and the bridge sent that clock, and the setup lost it after the ALSA sequencer. A
+test client of JACK then sent groups of messages to the adapter, 20 groups for each case, 100 ms
+apart. The metronome sends back each `F8`, and it ignores `FE`, Active Sensing.
+
+| Messages of a group | Clocks back |
+|---|---|
+| `F8` alone | 20 of 20 |
+| `FE` and `F8` at the same frame | 0 of 20 |
+| `F8` and `F8` at the same frame | 20 of 40 |
+| `F8` one frame, 21 µs, after `FE` | 4 of 20 |
+| `F8` 1 ms after `FE` | 20 of 20 |
+| `F8` 2 ms after `FE` | 20 of 20 |
+
+With `aseqsend` in place of JACK, every pair came back whole: `FE F8` and `F8 F8` 20 times each, and
+`FA F8` 5 times. The two messages of a pair came back 0.1 to 0.3 ms apart, so the metronome takes
+two messages back to back. The adapter loses the second of two messages that reach it less than
+1 ms apart. Its OUT endpoint takes packets of 8 bytes, two events of USB-MIDI. The loss fits an
+adapter that sends only the first event of a packet, and a kernel that puts two messages that come
+together in one packet.
+
+`aseqdump` prints every message. `amidi --dump` leaves out the clock and Active Sensing, unless it
+gets `-c` and `-a`.
 
 ## Limits
 
@@ -328,6 +365,10 @@ in a few edge cases of the session.
 - The other direction. For a MIDI master to drive the Link session, a bridge must estimate tempo
   and phase from the incoming clocks, and call `forceBeatAtTime`. link2midi does not do it yet:
   [roadmap.md](roadmap.md) lists it as a goal.
+- USB-MIDI adapters. The adapter of the Pi loses the second of two messages less than 1 ms apart
+  ([On the Pi](#on-the-pi)). With it, each Start loses the clock of its bar, and the device plays
+  one clock behind the session. By the same rule, a Stop less than 1 ms after a clock is lost, and
+  the device plays on. [roadmap.md](roadmap.md#the-usb-midi-adapter) states the remedy.
 - Network. Link uses UDP multicast on port 20808, on every active interface, loopback included. On
   one Mac it works with no network. Between Macs, the network must let multicast through.
 - Parsing. On 2026-12-07, four checks of the parsing of network messages landed on the 5.0 beta of
