@@ -139,6 +139,8 @@ void runClock(const ableton::Link &link, const MidiOut &out,
   }
   if (const auto stopEvent = scheduler.finish(clock.micros())) {
     out.send(*stopEvent, clock);
+    // CoreMIDI drops an event whose client exits before its timestamp.
+    std::this_thread::sleep_for(stopEvent->time - clock.micros());
   }
 }
 

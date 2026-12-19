@@ -176,7 +176,10 @@ void ClockPort::process(jack_nframes_t frames) {
   const auto window = link2midi::windowOf(*current);
   if (phase == Phase::Finishing) {
     if (const auto stop = m_scheduler.finish(window.begin)) {
-      write(buffer, 0, stop->message);
+      // A cycle shorter than kMinimumGap ends before the Stop.
+      write(buffer,
+            std::min(link2midi::frameOf(*current, stop->time), frames - 1),
+            stop->message);
     }
     m_stopCycle.store(index, std::memory_order_relaxed);
     m_phase.store(Phase::Finished, std::memory_order_release);

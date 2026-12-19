@@ -20,7 +20,8 @@ inline constexpr int kClocksPerBeat = 24;
 /// starts.
 inline constexpr std::chrono::milliseconds kStartLead{300};
 
-/// The time from Start to the clock of the start bar.
+/// The least time between two events that reach the devices, and the time
+/// from Start to the clock of the start bar.
 inline constexpr std::chrono::milliseconds kMinimumGap{2};
 
 /// The values of a ClockTiming before ClockTiming::create checks them.
@@ -74,13 +75,17 @@ class ClockScheduler {
 public:
   explicit ClockScheduler(const ClockTiming &timing);
 
-  /// The events due before the end of the window that no earlier call
-  /// returned, in time order. An event due before the window goes at its
-  /// begin. The span is valid until the next call.
+  /// The events of the window, in time order and at least kMinimumGap apart.
+  /// They are the events due before its end that no earlier call returned. An
+  /// event due before the window goes at its begin, and an event that the gap
+  /// moves past its end waits for the next call. The span is valid until the
+  /// next call.
   [[nodiscard]] std::span<const MidiEvent>
   advance(const ableton::Link::SessionState &session, Window window);
 
-  /// The Stop at now that ends the playback of the device, if it plays.
+  /// The Stop that ends the playback of the device, if it plays or a Stop
+  /// waits for the next window. It goes at now, or kMinimumGap after the last
+  /// event if that is later. The other events that wait never go out.
   [[nodiscard]] std::optional<MidiEvent> finish(std::chrono::microseconds now);
 
 private:
@@ -100,11 +105,21 @@ private:
   [[nodiscard]] std::int64_t
   sendClocks(const ableton::Link::SessionState &session, Window window,
              std::int64_t nextClock);
+  /// Moves each event of the call to kMinimumGap after the event before it,
+  /// if that is later, and keeps the events past the end of the window for
+  /// the next call.
+  void keepGaps(Window window);
+  /// The time, or kMinimumGap after the last event that went out if that is
+  /// later.
+  [[nodiscard]] std::chrono::microseconds
+  afterLastEvent(std::chrono::microseconds time) const;
 
   ClockTiming m_timing;
   std::optional<std::int64_t> m_nextClock;
   std::variant<Stopped, Armed, Playing> m_transport;
   std::vector<MidiEvent> m_events;
+  std::vector<MidiEvent> m_waiting;
+  std::optional<std::chrono::microseconds> m_lastTime;
 };
 
 /// Starts the transport of the session on the first bar line at least

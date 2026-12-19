@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -79,12 +80,15 @@ ClockTiming::create(const UncheckedTiming &timing) {
 
 ClockScheduler::ClockScheduler(const ClockTiming &timing) : m_timing{timing} {
   m_events.reserve(kEventCapacity);
+  m_waiting.reserve(kEventCapacity);
 }
 
 std::span<const MidiEvent>
 ClockScheduler::advance(const ableton::Link::SessionState &session,
                         Window window) {
-  m_events.clear();
+  m_events.assign(m_waiting.begin(), m_waiting.end());
+  m_waiting.clear();
+  const auto waited = std::ssize(m_events);
   std::int64_t nextClock = 0;
   if (m_nextClock.has_value() && onGrid(session, window, *m_nextClock)) {
     nextClock = *m_nextClock;
@@ -101,19 +105,26 @@ ClockScheduler::advance(const ableton::Link::SessionState &session,
   const auto stop = followTransport(session, window, nextClock);
   m_nextClock = sendClocks(session, window, nextClock);
   if (stop.has_value()) {
-    m_events.insert(
-        std::ranges::lower_bound(m_events, stop->time, {}, &MidiEvent::time),
-        *stop);
+    m_events.insert(std::ranges::lower_bound(m_events.begin() + waited,
+                                             m_events.end(), stop->time, {},
+                                             &MidiEvent::time),
+                    *stop);
   }
+  keepGaps(window);
   return m_events;
 }
 
 std::optional<MidiEvent> ClockScheduler::finish(microseconds now) {
-  if (!std::holds_alternative<Playing>(m_transport)) {
+  const bool stopWaits =
+      std::ranges::contains(m_waiting, MidiMessage::Stop, &MidiEvent::message);
+  if (!std::holds_alternative<Playing>(m_transport) && !stopWaits) {
     return std::nullopt;
   }
+  m_waiting.clear();
   m_transport = Stopped{};
-  return MidiEvent{.message = MidiMessage::Stop, .time = now};
+  const auto time = afterLastEvent(now);
+  m_lastTime = time;
+  return MidiEvent{.message = MidiMessage::Stop, .time = time};
 }
 
 bool ClockScheduler::onGrid(const ableton::Link::SessionState &session,
@@ -182,6 +193,24 @@ ClockScheduler::sendClocks(const ableton::Link::SessionState &session,
     m_events.push_back({.message = MidiMessage::Clock,
                         .time = std::max(sendTime, window.begin)});
   }
+}
+
+void ClockScheduler::keepGaps(Window window) {
+  for (auto event = m_events.begin(); event != m_events.end(); ++event) {
+    const auto time = afterLastEvent(std::max(event->time, window.begin));
+    if (time >= window.end) {
+      m_waiting.assign(event, m_events.end());
+      m_events.erase(event, m_events.end());
+      return;
+    }
+    event->time = time;
+    m_lastTime = time;
+  }
+}
+
+microseconds ClockScheduler::afterLastEvent(microseconds time) const {
+  return m_lastTime.has_value() ? std::max(time, *m_lastTime + kMinimumGap)
+                                : time;
 }
 
 void startOnNextBar(ableton::Link::SessionState &session, microseconds now,

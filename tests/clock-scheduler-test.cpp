@@ -60,6 +60,22 @@ std::vector<MidiEvent> runEveryMillisecond(ClockScheduler &scheduler,
              steps);
 }
 
+std::vector<MidiEvent> runCycles(ClockScheduler &scheduler,
+                                 const SessionState &session,
+                                 std::pair<microseconds, microseconds> interval,
+                                 microseconds length) {
+  std::vector<MidiEvent> events;
+  for (auto begin = interval.first; begin < interval.second; begin += length) {
+    const link2midi::Window window{.begin = begin, .end = begin + length};
+    for (const auto &event : scheduler.advance(session, window)) {
+      CHECK(event.time >= window.begin);
+      CHECK(event.time < window.end);
+      events.push_back(event);
+    }
+  }
+  return events;
+}
+
 std::vector<MidiEvent> only(const std::vector<MidiEvent> &events,
                             MidiMessage message) {
   std::vector<MidiEvent> matching;
@@ -194,6 +210,27 @@ TEST_CASE("The clocks before a stop inside a window come before it") {
   CHECK(std::ranges::is_sorted(events, {}, &MidiEvent::time));
 }
 
+TEST_CASE("A Stop due 0.5 ms after a clock goes out 2 ms after the clock") {
+  const ableton::Link link{120.0};
+  auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
+  REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 7.9),
+               MidiMessage::Start)
+              .size() == 1);
+
+  const auto clockTime = session.timeAtBeat(8.0, kQuantum);
+  session.setIsPlaying(false, clockTime + 500us);
+  const auto events =
+      scheduler.advance(session, {.begin = session.timeAtBeat(7.95, kQuantum),
+                                  .end = session.timeAtBeat(8.1, kQuantum)}) |
+      std::ranges::to<std::vector>();
+
+  const auto stops = only(events, MidiMessage::Stop);
+  REQUIRE(stops.size() == 1);
+  CHECK(stops.front().time == clockTime + kGap);
+}
+
 TEST_CASE("A clock due at the end of a window goes out in the next window") {
   const ableton::Link link{120.0};
   const auto session = link.captureAppSessionState();
@@ -216,8 +253,8 @@ TEST_CASE("A clock due at the end of a window goes out in the next window") {
   CHECK(next.front().time == clockTime);
 }
 
-TEST_CASE("Windows with a gap between them send the clocks of the gap at the "
-          "start of the next window") {
+TEST_CASE("Windows with a gap between them send the clocks of the gap from the "
+          "start of the next window, 2 ms apart") {
   const ableton::Link link{120.0};
   const auto session = link.captureAppSessionState();
   ClockScheduler scheduler{timing(0us)};
@@ -241,12 +278,36 @@ TEST_CASE("Windows with a gap between them send the clocks of the gap at the "
     return event.message == MidiMessage::Clock;
   }));
   CHECK(events[0].time == resume);
-  CHECK(events[1].time == resume);
-  CHECK(events[2].time == resume);
+  CHECK(events[1].time == resume + kGap);
+  CHECK(events[2].time == resume + (2 * kGap));
   CHECK(events[3].time == session.timeAtBeat(1.0 + (5.0 / 24.0), kQuantum));
 }
 
-TEST_CASE("Finishing while the device plays stops it") {
+TEST_CASE("After a jump of 0.2 beat, with windows of 1 ms, the clocks that "
+          "catch up go out 2 ms apart, and none is lost") {
+  const ableton::Link link{120.0};
+  auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  const auto jumpTime = session.timeAtBeat(5.0, kQuantum);
+  static_cast<void>(runCycles(
+      scheduler, session, {session.timeAtBeat(4.0, kQuantum), jumpTime}, 1ms));
+
+  session.forceBeatAtTime(5.2, jumpTime, kQuantum);
+  const auto clocks =
+      runCycles(scheduler, session, {jumpTime, jumpTime + 50ms}, 1ms);
+
+  // The clocks of beat 5 to beat 5 + 4/24 fall behind the jump. The clock of
+  // beat 5 + 5/24 is due 4.2 ms after it, and the next two on the grid.
+  REQUIRE(clocks.size() == 8);
+  CHECK(clocks.front().time == jumpTime);
+  for (std::size_t index = 1; index < clocks.size(); ++index) {
+    CHECK(clocks[index].time - clocks[index - 1].time >= kGap);
+  }
+  CHECK(clocks[6].time == session.timeAtBeat(5.25, kQuantum));
+}
+
+TEST_CASE("Finishing 0.5 ms after a clock stops the device 2 ms after the "
+          "clock") {
   const ableton::Link link{120.0};
   auto session = link.captureAppSessionState();
   ClockScheduler scheduler{timing(0us)};
@@ -255,12 +316,34 @@ TEST_CASE("Finishing while the device plays stops it") {
                MidiMessage::Start)
               .size() == 1);
 
-  const auto now = session.timeAtBeat(5.001, kQuantum);
-  const auto stop = scheduler.finish(now);
+  const auto clockTime = session.timeAtBeat(5.0, kQuantum);
+  const auto stop = scheduler.finish(clockTime + 500us);
 
   REQUIRE(stop.has_value());
   CHECK(stop->message == MidiMessage::Stop);
-  CHECK(stop->time == now);
+  CHECK(stop->time == clockTime + kGap);
+}
+
+TEST_CASE("Finishing sends the Stop that waits for the next window") {
+  const ableton::Link link{120.0};
+  auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
+  REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 7.9),
+               MidiMessage::Start)
+              .size() == 1);
+
+  const auto clockTime = session.timeAtBeat(8.0, kQuantum);
+  session.setIsPlaying(false, clockTime + 500us);
+  const auto events = scheduler.advance(session, {.begin = clockTime - 10ms,
+                                                  .end = clockTime + 1ms}) |
+                      std::ranges::to<std::vector>();
+  const auto stop = scheduler.finish(clockTime + 1ms);
+
+  CHECK(only(events, MidiMessage::Stop).empty());
+  REQUIRE(stop.has_value());
+  CHECK(stop->message == MidiMessage::Stop);
+  CHECK(stop->time == clockTime + kGap);
 }
 
 TEST_CASE("A start requested 250 ms before a bar line waits for the next "
@@ -290,5 +373,30 @@ TEST_CASE("advance over a window of one second at 999 BPM allocates no "
 
   // 999 BPM gives 399.6 clocks a second.
   CHECK(events.size() >= 399);
+  CHECK(allocations.count == 0);
+}
+
+TEST_CASE("An advance that holds clocks for the next window allocates no "
+          "memory") {
+  const ableton::Link link{120.0};
+  const auto session = link.captureAppSessionState();
+  ClockScheduler scheduler{timing(0us)};
+  const auto start = session.timeAtBeat(1.0, kQuantum);
+  const auto resume = start + 100ms;
+  static_cast<void>(
+      scheduler.advance(session, {.begin = start, .end = start + 1ms}));
+  auto &allocations = allocationsOfThisThread();
+
+  allocations = {.counting = true, .count = 0};
+  const auto first =
+      scheduler.advance(session, {.begin = resume, .end = resume + 1ms}).size();
+  const auto second =
+      scheduler.advance(session, {.begin = resume + 2ms, .end = resume + 3ms})
+          .size();
+  allocations.counting = false;
+
+  // Four clocks fall in the 100 ms before resume, and go out 2 ms apart.
+  CHECK(first == 1);
+  CHECK(second == 1);
   CHECK(allocations.count == 0);
 }
