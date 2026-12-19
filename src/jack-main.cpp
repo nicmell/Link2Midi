@@ -176,7 +176,10 @@ void ClockPort::process(jack_nframes_t frames) {
   const auto window = link2midi::windowOf(*current);
   if (phase == Phase::Finishing) {
     if (const auto stop = m_scheduler.finish(window.begin)) {
-      write(buffer, 0, stop->message);
+      // A cycle shorter than kMinimumGap ends before the Stop.
+      write(buffer,
+            std::min(link2midi::frameOf(*current, stop->time), frames - 1),
+            stop->message);
     }
     m_stopCycle.store(index, std::memory_order_relaxed);
     m_phase.store(Phase::Finished, std::memory_order_release);
@@ -205,11 +208,9 @@ std::optional<JackCycle> ClockPort::cycle(jack_nframes_t frames) const {
 }
 
 void ClockPort::write(void *buffer, std::uint32_t frame, MidiMessage message) {
-  // The bridge -X seq takes one message from each event.
-  for (const std::uint8_t status : link2midi::statusBytes(message)) {
-    if (jack_midi_event_write(buffer, frame, &status, 1) != 0) {
-      m_lost.fetch_add(1, std::memory_order_relaxed);
-    }
+  const std::uint8_t status = link2midi::statusByte(message);
+  if (jack_midi_event_write(buffer, frame, &status, 1) != 0) {
+    m_lost.fetch_add(1, std::memory_order_relaxed);
   }
 }
 

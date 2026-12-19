@@ -19,16 +19,21 @@ is a bar of the session. It stays one as long as no clock is lost.
 beat          3                       4 (phase 0)                     5
 Link          *-----------------------*-------------------------------*
 MIDI clock    |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  | ...  24 per beat, 20.83 ms apart at 120 BPM
-device        stopped, has the tempo  |FA + F8: bar 1 of the device
+device        stopped, has the tempo  |F8, 2 ms after FA: bar 1 of the device
 sclang        bundle sent 0.2 s early ------------------------------> sounds on beat 4
 ```
 
 The rules:
 
-- Start goes with the clock of the first bar line after `timeForIsPlaying()`, in the same MIDI
-  packet. When link2midi starts the transport itself (Enter), it picks the first bar line at least
-  300 ms away, `kStartLead`. Every peer then gets the new state before the bar line.
+- Start goes 2 ms (`kMinimumGap`) before the clock of the first bar line after
+  `timeForIsPlaying()`, and that clock stays on the bar line. A receiver counts the first clock
+  after Start as the first of the song. When link2midi starts the transport itself (Enter), it
+  picks the first bar line at least 300 ms away, `kStartLead`. Every peer then gets the new state
+  before the bar line.
 - Stop goes out at `timeForIsPlaying()`. If that time is past, Stop goes out at once.
+- Two messages go out at least 2 ms apart. A message due less than 2 ms after the one before goes
+  2 ms after it. The USB-MIDI adapter of the Pi loses the second of two messages less than 1 ms
+  apart ([On the Pi](#on-the-pi)).
 - The clock runs while the session is stopped, so the device knows the tempo when Start arrives.
 - A change of tempo needs no code: the next clocks follow the new timeline. The clocks that already
   left the program keep the old tempo: at most 20 ms of them in CoreMIDI, and at most one cycle
@@ -53,7 +58,10 @@ MIDI 1.0 system message travels as one UMP word of message type 1, group 0.
 
 The main thread reads the commands on stdin with `readCommands` of `src/session.cpp`, which
 link2midi-jack shares, and commits each change with `commitAppSessionState()`. On `q` or at the
-end of stdin, it stops the clock thread, which sends Stop to a device that plays.
+end of stdin, it stops the clock thread, which sends Stop to a device that plays. The Stop goes
+2 ms after the last message that the thread gave CoreMIDI, if that is later than now, so up to the
+lookahead plus 2 ms ahead. The thread waits until that time before it ends: in a test, CoreMIDI
+dropped a message 5 ms ahead when its client exited at once.
 
 ## The scheduler
 
@@ -65,7 +73,7 @@ object that is not enabled.
 stateDiagram-v2
     [*] --> Stopped
     Stopped --> Armed: the session plays
-    Armed --> Playing: the clock of the start bar goes out with FA
+    Armed --> Playing: FA goes out, 2 ms before the clock of the start bar
     Armed --> Stopped: the session stops
     Playing --> Stopped: the session stops, FC at timeForIsPlaying()
     Playing --> Stopped: the timeline jumps more than 0.25 beat, FC at once
@@ -73,13 +81,13 @@ stateDiagram-v2
 ```
 
 Each call of `advance` gets a window of host times, from its begin up to its end, and returns the
-events due before the end that no earlier call returned, in time order. An event due before the
-window goes at its begin. link2midi passes the window from now to now plus the lookahead, and
-link2midi-jack the window of a cycle. `advance` writes the events to a buffer that the
-constructor reserves, and returns a view of it. So it allocates no memory, as the process
-callback of JACK requires, and a test counts the allocations of a call.
+events due before the end that no earlier call returned, in time order and at least 2 ms apart.
+An event due before the window goes at its begin. link2midi passes the window from now to now
+plus the lookahead, and link2midi-jack the window of a cycle. `advance` writes the events to a
+buffer that the constructor reserves, and returns a view of it. So it allocates no memory, as the
+process callback of JACK requires, and a test counts the allocations of a call.
 
-Each call of `advance` does three steps:
+Each call of `advance` does four steps:
 
 1. It compares the next clock with the beat at the begin of the window. If the timeline moved by
    more than 0.25 beat, the count starts again from the next clock, and a device that plays gets
@@ -90,7 +98,15 @@ Each call of `advance` does three steps:
    device plays, Stop waits for the window that holds `timeForIsPlaying()` less the offset, and
    goes among the clocks of that window in time order. If the session plays again before that
    window, Stop does not go out: for the devices, the session never stopped.
-3. It sends each clock whose time, less the offset, falls before the end of the window.
+3. It sends each clock whose time, less the offset, falls before the end of the window. Start goes
+   2 ms before the clock of its bar line, so it can fall in the window before that clock.
+4. It moves each event to 2 ms after the event before it, if that is later, also across calls. An
+   event that this moves past the end of the window waits for the next call, with the events
+   after it. A buffer that the constructor reserves holds them.
+
+`finish` gives the Stop that ends the playback, at the time that it gets, or 2 ms after the last
+event if that is later. It also gives a Stop that still waits for a window, and drops the other
+events that wait.
 
 `ClockTiming::create` and `Options::parse` check the command line once, at the start. They refuse
 a quantum whose bar is not a whole number of clocks. With `--quantum 4.1`, a bar holds 98.4 clocks,
@@ -114,10 +130,10 @@ atomic.
 
 The process callback calls only `jack_port_get_buffer`, `jack_midi_clear_buffer`,
 `jack_get_cycle_times`, `captureAudioSessionState`, `advance` and `jack_midi_event_write`, and
-atomic operations. It takes no lock, makes no allocation and does no I/O. `StartAndClock` becomes
-two events at the same frame, FA then F8, because `-X seq` reads one message from each event.
-`jack_midi_event_write` refuses an event at a frame past the cycle, or before the previous event
-of the cycle. link2midi-jack counts the refused messages and prints the count when it exits.
+atomic operations. It takes no lock, makes no allocation and does no I/O. Each message is one
+event of one byte, because `-X seq` reads one message from each event. `jack_midi_event_write`
+refuses an event at a frame past the cycle, or before the previous event of the cycle.
+link2midi-jack counts the refused messages and prints the count when it exits.
 
 A thread of link2midi-jack connects `clock_out` to the MIDI inputs of the other clients that
 `--dest` or `--all` selects, by the name or an alias of the port. It connects them at the start,
@@ -127,11 +143,13 @@ where a request to the server can wait for a notification to itself. A connectio
 counts as a success. A connection that someone removes stays removed until the port registers
 again.
 
-On `q` or at the end of stdin, the next cycle writes the Stop of `finish` at frame 0. The main
-thread then waits for two more cycles, at most 1 s, because the bridge takes the output of a cycle
-during the next one. Then the client deactivates and closes. If the server goes away, the shutdown
-callback writes a fixed message with `write(2)` and sets a flag, because JACK calls it as an
-asynchronous signal handler. At `q`, link2midi-jack then exits with 1, without the Stop.
+On `q` or at the end of stdin, the next cycle writes the Stop of `finish` at the frame of its
+time, at most 2 ms after the begin of the window. A cycle shorter than 2 ms puts it at its last
+frame. The main thread then waits for two more cycles, at most 1 s, because the bridge takes the
+output of a cycle during the next one. Then the client deactivates and closes. If the server goes
+away, the shutdown callback writes a fixed message with `write(2)` and sets a flag, because JACK
+calls it as an asynchronous signal handler. At `q`, link2midi-jack then exits with 1, without the
+Stop.
 
 ## The MIDI bridges of JACK
 
@@ -224,6 +242,25 @@ on each beat. The receive block of CoreMIDI only stamps the arrival of each MIDI
 queues it, without a lock. Another thread of the probe measures and prints, so the work of the
 probe does not delay the next packets.
 
+On 2026-12-19, with the change that keeps 2 ms between two messages, built by the `release`
+preset, clockprobe and sclang ran with each program in turn. In each run, Enter started the
+transport, `140` set the tempo, Enter stopped and started the transport again, and `q` ended the
+run while the transport played. The JACK server ran in the synchronous mode,
+`jackd -S -X coremidi -d coreaudio`.
+
+| Measure | link2midi | link2midi-jack with `jackd -S` |
+|---|---|---|
+| MIDI Start against the Link bar line, two starts | -1.965 and -1.973 ms | -1.985 and -1.977 ms |
+| The part of sclang started by `\linkStart` | +0.50 and +0.61 ms from the bar line | +1.14 and +1.18 ms from the bar line |
+| Arrival of the MIDI clocks | 1074 clocks: median 27 µs late, p99 55 µs. One clock arrived 1.47 ms late at the change of tempo. | 1123 clocks: median 24 µs late, p99 50 µs, at most 109 µs |
+| Timestamps of the MIDI clocks | Median 7.9 µs early, p99 7.3 µs early, except the clock above | Median 9.3 µs early, from 21.6 µs early to 2.7 µs late |
+| sclang event on each beat, with latency 0 and no server | Mean 0.83 ms late, at most 1.24 ms | Mean 1.01 ms late, at most 1.36 ms |
+| Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. | The probe and sclang moved to 140 BPM. |
+| Stop on Enter, and on `q` while the transport played | Both arrived. | Both arrived, and the port refused no message. |
+
+Start went 2 ms before the bar line, and arrived as late as the clocks. The clock 1.47 ms late was
+already in CoreMIDI when the tempo changed, and kept the old tempo.
+
 On 2026-12-16, with the code of this repository after the changes for JACK, built by the
 `release` preset, clockprobe and sclang ran with each program in turn. In each run, Enter started
 the transport, `140` set the tempo, Enter stopped and started the transport again, and `q` ended
@@ -302,7 +339,60 @@ Earlier, with the same scheduling in the single file `link2midi.cpp` and Link 4.
 
 The delay of sclang with latency 0 comes from the scheduler of the language and from UDP. With
 `latency_(s.latency)` the server plays each bundle at its timestamp, and that delay does not reach
-the audio. Nobody measured the audio of scsynth, or a hardware device.
+the audio. Nobody measured the audio of scsynth, or the timing of a hardware device.
+
+### On the Pi
+
+On 2026-12-19, link2midi-jack ran on the Pi 5, built by the `linux-release` preset. The JACK server
+ran `-X seq` in the asynchronous mode, with periods of 1024 frames at 48 kHz. The clock port went to
+the USB-MIDI adapter of the setup, "USB MIDI Interface" with the USB id `fc02:0101`, and on to the
+metronome in IN mode. The thru of the metronome sent each message back through the adapter.
+`aseqdump` printed each message that came back, and a script stamped the time of its arrival.
+
+| Measure | Result |
+|---|---|
+| Messages back, in two runs at 120 BPM with four starts | 1335 clocks, 4 Starts and 4 Stops |
+| Time between two clocks | Median 20.81 ms |
+| The clock of the start bar | Lost at each of the 4 starts. "Midi Through" got it each time. |
+
+So link2midi-jack and the bridge sent that clock, and the setup lost it after the ALSA sequencer. A
+test client of JACK then sent groups of messages to the adapter, 20 groups for each case, 100 ms
+apart. The metronome sends back each `F8`, and it ignores `FE`, Active Sensing.
+
+| Messages of a group | Clocks back |
+|---|---|
+| `F8` alone | 20 of 20 |
+| `FE` and `F8` at the same frame | 0 of 20 |
+| `F8` and `F8` at the same frame | 20 of 40 |
+| `F8` one frame, 21 µs, after `FE` | 4 of 20 |
+| `F8` 1 ms after `FE` | 20 of 20 |
+| `F8` 2 ms after `FE` | 20 of 20 |
+
+With `aseqsend` in place of JACK, every pair came back whole: `FE F8` and `F8 F8` 20 times each, and
+`FA F8` 5 times. The two messages of a pair came back 0.1 to 0.3 ms apart, so the metronome takes
+two messages back to back. The adapter loses the second of two messages that reach it less than
+1 ms apart. Its OUT endpoint takes packets of 8 bytes, two events of USB-MIDI. The loss fits an
+adapter that sends only the first event of a packet, and a kernel that puts two messages that come
+together in one packet.
+
+Later the same day, link2midi-jack ran with the change that keeps 2 ms between two messages. It
+sent the clock to the adapter, and also to "Midi Through", a port of the ALSA sequencer that
+passes on what it gets, so `aseqdump` printed what link2midi-jack sent. In 37 s at 120 BPM, Enter
+started and stopped the transport ten times. The port refused no message.
+
+| Measure | "Midi Through" | Back from the metronome |
+|---|---|---|
+| Messages | 1774 clocks, 10 Starts and 10 Stops | 1774 clocks, 10 Starts and 10 Stops |
+| From Start to the clock of its bar | 1.90 to 2.09 ms | 1.95 to 2.17 ms |
+| Shortest time between two messages | 1.89 ms | 1.81 ms |
+| Time between two clocks | Median 20.80 ms, at most 21.59 ms | Median 20.81 ms, at most 21.53 ms |
+
+So the clock of each start bar reached the metronome, and so did each Stop. The longest time
+between two clocks holds a Stop 19.68 ms after the first clock: the gap moved the second clock
+about 0.8 ms later.
+
+`aseqdump` prints every message. `amidi --dump` leaves out the clock and Active Sensing, unless it
+gets `-c` and `-a`.
 
 ## Limits
 
@@ -328,6 +418,12 @@ in a few edge cases of the session.
 - The other direction. For a MIDI master to drive the Link session, a bridge must estimate tempo
   and phase from the incoming clocks, and call `forceBeatAtTime`. link2midi does not do it yet:
   [roadmap.md](roadmap.md) lists it as a goal.
+- USB-MIDI adapters. The adapter of the Pi, the only one at hand, loses the second of two messages
+  less than 1 ms apart ([On the Pi](#on-the-pi)), so link2midi keeps 2 ms between two messages.
+  Above 625 BPM, two clocks come less than 4 ms apart, and there is no room for Start 2 ms from
+  each of them. Start then makes the clock of the bar and the next ones late, by up to 1.5 ms at
+  999 BPM. In a JACK cycle shorter than 2 ms, the Stop of `q` can come less than 2 ms after the
+  last clock.
 - Network. Link uses UDP multicast on port 20808, on every active interface, loopback included. On
   one Mac it works with no network. Between Macs, the network must let multicast through.
 - Parsing. On 2026-12-07, four checks of the parsing of network messages landed on the 5.0 beta of

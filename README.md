@@ -192,7 +192,8 @@ Start the three programs in this order, each in its own terminal:
 ```
 
 `clockprobe 40 3` runs for 40 seconds and enables Link after 3. Press Enter in link2midi to start
-and stop the transport. When it exits, clockprobe prints its statistics.
+and stop the transport. When it exits, clockprobe prints its statistics. It reports MIDI Start
+2 ms before the bar line, because Start goes 2 ms before the clock of the bar.
 
 To measure link2midi-jack, run it in place of link2midi, with the JACK server of "JACK on the
 Mac". The bridge shows "Link Probe" to JACK as a port:
