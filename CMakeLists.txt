@@ -56,4 +56,4 @@ endif()
 
 add_subdirectory(tests)
 
-link2midi_lint_sclang(examples/sync.scd tools/linkclock-test.scd)
+link2midi_lint_sclang(examples/sync.scd examples/tempo.scd tools/linkclock-test.scd)

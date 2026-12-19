@@ -41,7 +41,8 @@ the next goals and the open decisions: a systemd service on a Raspberry Pi 5, as
   `copies-test.cpp` checks the constants that sclang copies from the C++ code.
   `allocation-count.*` replaces `operator new` to count the allocations of a thread.
 - `tools/`: `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools.
-- `examples/sync.scd`: sclang in the session of link2midi.
+- `examples/`: `sync.scd`, sclang in the session of link2midi, and `tempo.scd`, which also sets
+  its tempo.
 - `external/link`: the Link submodule at the tag `Link-4.1.1`, with asio.
 - `vm/lima.yaml`: a Lima VM of Debian 13 for arm64, with `jackd`, its MIDI bridge `-X seq` and the
   ALSA sequencer.
