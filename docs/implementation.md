@@ -242,6 +242,25 @@ on each beat. The receive block of CoreMIDI only stamps the arrival of each MIDI
 queues it, without a lock. Another thread of the probe measures and prints, so the work of the
 probe does not delay the next packets.
 
+On 2026-12-19, with the change that keeps 2 ms between two messages, built by the `release`
+preset, clockprobe and sclang ran with each program in turn. In each run, Enter started the
+transport, `140` set the tempo, Enter stopped and started the transport again, and `q` ended the
+run while the transport played. The JACK server ran in the synchronous mode,
+`jackd -S -X coremidi -d coreaudio`.
+
+| Measure | link2midi | link2midi-jack with `jackd -S` |
+|---|---|---|
+| MIDI Start against the Link bar line, two starts | -1.965 and -1.973 ms | -1.985 and -1.977 ms |
+| The part of sclang started by `\linkStart` | +0.50 and +0.61 ms from the bar line | +1.14 and +1.18 ms from the bar line |
+| Arrival of the MIDI clocks | 1074 clocks: median 27 µs late, p99 55 µs. One clock arrived 1.47 ms late at the change of tempo. | 1123 clocks: median 24 µs late, p99 50 µs, at most 109 µs |
+| Timestamps of the MIDI clocks | Median 7.9 µs early, p99 7.3 µs early, except the clock above | Median 9.3 µs early, from 21.6 µs early to 2.7 µs late |
+| sclang event on each beat, with latency 0 and no server | Mean 0.83 ms late, at most 1.24 ms | Mean 1.01 ms late, at most 1.36 ms |
+| Change of tempo from 120 to 140 BPM | The probe and sclang moved to 140 BPM. | The probe and sclang moved to 140 BPM. |
+| Stop on Enter, and on `q` while the transport played | Both arrived. | Both arrived, and the port refused no message. |
+
+Start went 2 ms before the bar line, and arrived as late as the clocks. The clock 1.47 ms late was
+already in CoreMIDI when the tempo changed, and kept the old tempo.
+
 On 2026-12-16, with the code of this repository after the changes for JACK, built by the
 `release` preset, clockprobe and sclang ran with each program in turn. In each run, Enter started
 the transport, `140` set the tempo, Enter stopped and started the transport again, and `q` ended
@@ -355,6 +374,22 @@ two messages back to back. The adapter loses the second of two messages that rea
 1 ms apart. Its OUT endpoint takes packets of 8 bytes, two events of USB-MIDI. The loss fits an
 adapter that sends only the first event of a packet, and a kernel that puts two messages that come
 together in one packet.
+
+Later the same day, link2midi-jack ran with the change that keeps 2 ms between two messages. It
+sent the clock to the adapter, and also to "Midi Through", a port of the ALSA sequencer that
+passes on what it gets, so `aseqdump` printed what link2midi-jack sent. In 37 s at 120 BPM, Enter
+started and stopped the transport ten times. The port refused no message.
+
+| Measure | "Midi Through" | Back from the metronome |
+|---|---|---|
+| Messages | 1774 clocks, 10 Starts and 10 Stops | 1774 clocks, 10 Starts and 10 Stops |
+| From Start to the clock of its bar | 1.90 to 2.09 ms | 1.95 to 2.17 ms |
+| Shortest time between two messages | 1.89 ms | 1.81 ms |
+| Time between two clocks | Median 20.80 ms, at most 21.59 ms | Median 20.81 ms, at most 21.53 ms |
+
+So the clock of each start bar reached the metronome, and so did each Stop. The longest time
+between two clocks holds a Stop 19.68 ms after the first clock: the gap moved the second clock
+about 0.8 ms later.
 
 `aseqdump` prints every message. `amidi --dump` leaves out the clock and Active Sensing, unless it
 gets `-c` and `-a`.
