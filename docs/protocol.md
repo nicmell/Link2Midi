@@ -166,8 +166,8 @@ messages. The protocol does not carry the bar. Bar 1 of a device is the point wh
 Start. It does not carry the latency either, so the sender must make up for it.
 
 The official table only says that Timing Clocks follow Start. In practice, a receiver counts the
-first `F8` after `FA` as the start of the song. So link2midi sends `FA` and the clock of the bar
-line in the same MIDI packet.
+first `F8` after `FA` as the start of the song. So link2midi sends `FA` 2 ms before the clock of
+the bar line, and that clock stays on the bar line.
 
 ## Sources
 

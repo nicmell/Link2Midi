@@ -29,7 +29,7 @@ the next goals and the open decisions: a systemd service on a Raspberry Pi 5, as
 ## Layout
 
 - `src/clock-scheduler.*`: `ClockScheduler`, which turns a `SessionState` and a `Window` into timed
-  MIDI events, `ClockTiming`, `kStartLead` and `statusBytes`. It does no I/O.
+  MIDI events, `ClockTiming`, `kStartLead`, `kMinimumGap` and `statusByte`. It does no I/O.
 - `src/options.*`: `Options::parse` for the two programs, and `parseTempo`.
 - `src/session.*`: `joinSession` and `readCommands`, the session and the commands on stdin of the
   two programs.

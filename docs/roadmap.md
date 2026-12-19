@@ -16,7 +16,9 @@ ports that its options name ([README.md](../README.md#use),
 its tests on Debian 13 for arm64, with the MIDI bridge of the Pi
 ([README.md](../README.md#linux)). The Pi serves for the measurements and the final tests. On the
 Pi, the server runs the bridge `-X seq`, and link2midi-jack sends the clock through the USB-MIDI
-adapter to the metronome ([implementation.md](implementation.md#on-the-pi)).
+adapter to the metronome ([implementation.md](implementation.md#on-the-pi)). The adapter loses the
+second of two messages less than 1 ms apart, so link2midi keeps at least 2 ms between two messages
+([implementation.md](implementation.md#from-link-to-midi-clock)).
 
 1. A service. On the Pi, link2midi runs as a systemd unit, with no terminal. It starts at boot
    after the JACK server, and it sends Stop to the devices when systemd stops it.
@@ -84,16 +86,6 @@ For link2midi, this means:
   120 BPM. Either the firmware sends `F8` together with `FA`, or that program puts beat 0 one
   clock before the first `F8`.
 - Link takes a tempo from 20 to 999 BPM, so the session cannot follow the pot below 20 BPM.
-
-## The USB-MIDI adapter
-
-The Pi reaches the metronome through a cheap adapter, "USB MIDI Interface", with the USB id
-`fc02:0101`. It loses the second of two messages that reach it less than 1 ms apart
-([implementation.md](implementation.md#on-the-pi)). With it, each Start loses the clock of its bar.
-No better adapter is at hand.
-
-Decided on 2026-12-19: link2midi-jack keeps at least 2 ms between two messages. In the
-measurements, 1 ms was enough.
 
 ## Control over MIDI
 
