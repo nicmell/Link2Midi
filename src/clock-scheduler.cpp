@@ -3,7 +3,6 @@
 #include <ableton/Link.hpp>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -35,10 +34,9 @@ constexpr double kWholeNumberTolerance = 1e-9;
 
 constexpr std::size_t kEventCapacity = 512;
 
-constexpr std::array<std::uint8_t, 1> kClockBytes{0xF8};
-// A receiver counts the first clock after Start as the first of the song.
-constexpr std::array<std::uint8_t, 2> kStartAndClockBytes{0xFA, 0xF8};
-constexpr std::array<std::uint8_t, 1> kStopBytes{0xFC};
+constexpr std::uint8_t kTimingClock = 0xF8;
+constexpr std::uint8_t kStart = 0xFA;
+constexpr std::uint8_t kStop = 0xFC;
 
 std::int64_t ceilToMultiple(std::int64_t value, std::int64_t step) {
   const auto remainder = ((value % step) + step) % step;
@@ -51,14 +49,14 @@ double beatOfClock(std::int64_t clock) {
 
 } // namespace
 
-std::span<const std::uint8_t> statusBytes(MidiMessage message) {
+std::uint8_t statusByte(MidiMessage message) {
   switch (message) {
   case MidiMessage::Clock:
-    return kClockBytes;
-  case MidiMessage::StartAndClock:
-    return kStartAndClockBytes;
+    return kTimingClock;
+  case MidiMessage::Start:
+    return kStart;
   case MidiMessage::Stop:
-    return kStopBytes;
+    return kStop;
   }
   std::unreachable();
 }
@@ -166,17 +164,23 @@ ClockScheduler::sendClocks(const ableton::Link::SessionState &session,
     const auto sendTime =
         session.timeAtBeat(beatOfClock(nextClock), m_timing.quantum()) -
         m_timing.offset();
+    if (const auto *armed = std::get_if<Armed>(&m_transport);
+        armed != nullptr && armed->startClock == nextClock) {
+      // A receiver counts the first clock after Start as the first of the
+      // song.
+      const auto startTime = sendTime - kMinimumGap;
+      if (startTime >= window.end) {
+        return nextClock;
+      }
+      m_events.push_back({.message = MidiMessage::Start,
+                          .time = std::max(startTime, window.begin)});
+      m_transport = Playing{};
+    }
     if (sendTime >= window.end) {
       return nextClock;
     }
-    const auto *armed = std::get_if<Armed>(&m_transport);
-    const bool starts = armed != nullptr && armed->startClock == nextClock;
-    m_events.push_back(
-        {.message = starts ? MidiMessage::StartAndClock : MidiMessage::Clock,
-         .time = std::max(sendTime, window.begin)});
-    if (starts) {
-      m_transport = Playing{};
-    }
+    m_events.push_back({.message = MidiMessage::Clock,
+                        .time = std::max(sendTime, window.begin)});
   }
 }
 

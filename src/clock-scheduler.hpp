@@ -20,6 +20,9 @@ inline constexpr int kClocksPerBeat = 24;
 /// starts.
 inline constexpr std::chrono::milliseconds kStartLead{300};
 
+/// The time from Start to the clock of the start bar.
+inline constexpr std::chrono::milliseconds kMinimumGap{2};
+
 /// The values of a ClockTiming before ClockTiming::create checks them.
 struct UncheckedTiming {
   double quantum;
@@ -48,10 +51,10 @@ private:
 };
 
 /// A MIDI message that link2midi sends.
-enum class MidiMessage : std::uint8_t { Clock, StartAndClock, Stop };
+enum class MidiMessage : std::uint8_t { Clock, Start, Stop };
 
-/// The status bytes of the messages, in the order in which they go out.
-[[nodiscard]] std::span<const std::uint8_t> statusBytes(MidiMessage message);
+/// The status byte of the message.
+[[nodiscard]] std::uint8_t statusByte(MidiMessage message);
 
 /// A MIDI message and the host time at which it reaches the devices.
 struct MidiEvent {

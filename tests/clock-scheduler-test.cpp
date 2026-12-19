@@ -27,6 +27,7 @@ using namespace std::chrono_literals;
 
 constexpr double kQuantum = 4.0;
 constexpr microseconds kLookahead = 20ms;
+constexpr microseconds kGap = 2ms;
 
 ClockTiming timing(microseconds offset) {
   auto result = ClockTiming::create({.quantum = kQuantum, .offset = offset});
@@ -78,18 +79,24 @@ TEST_CASE("A quantum that is not a whole number of clocks is rejected") {
   CHECK_FALSE(ClockTiming::create({.quantum = 4.1, .offset = 0us}).has_value());
 }
 
-TEST_CASE("Start goes out once, with the clock of the first bar line after "
-          "the transport start, earlier by the offset") {
+TEST_CASE("Start goes out once, 2 ms before the clock of the first bar line "
+          "after the transport start, which stays on the bar line, both "
+          "earlier by the offset") {
   const ableton::Link link{120.0};
   auto session = link.captureAppSessionState();
   ClockScheduler scheduler{timing(5ms)};
   session.setIsPlaying(true, session.timeAtBeat(8.5, kQuantum));
 
-  const auto starts = only(runEveryMillisecond(scheduler, session, 5.0, 13.0),
-                           MidiMessage::StartAndClock);
+  const auto events = runEveryMillisecond(scheduler, session, 5.0, 13.0);
 
-  REQUIRE(starts.size() == 1);
-  CHECK(starts.front().time == session.timeAtBeat(12.0, kQuantum) - 5ms);
+  REQUIRE(only(events, MidiMessage::Start).size() == 1);
+  const auto start =
+      std::ranges::find(events, MidiMessage::Start, &MidiEvent::message);
+  const auto bar = session.timeAtBeat(12.0, kQuantum) - 5ms;
+  CHECK(start->time == bar - kGap);
+  REQUIRE(std::next(start) != events.end());
+  CHECK(std::next(start)->message == MidiMessage::Clock);
+  CHECK(std::next(start)->time == bar);
 }
 
 TEST_CASE("Steps of any length below the lookahead send each clock once, "
@@ -128,7 +135,7 @@ TEST_CASE("A jump of the timeline while the device plays stops it and starts "
   ClockScheduler scheduler{timing(0us)};
   session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
   REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 5.0),
-               MidiMessage::StartAndClock)
+               MidiMessage::Start)
               .size() == 1);
 
   const auto jumpTime = session.timeAtBeat(5.0, kQuantum);
@@ -138,9 +145,9 @@ TEST_CASE("A jump of the timeline while the device plays stops it and starts "
 
   REQUIRE_FALSE(events.empty());
   CHECK(events.front().message == MidiMessage::Stop);
-  const auto starts = only(events, MidiMessage::StartAndClock);
+  const auto starts = only(events, MidiMessage::Start);
   REQUIRE(starts.size() == 1);
-  CHECK(starts.front().time == session.timeAtBeat(8.0, kQuantum));
+  CHECK(starts.front().time == session.timeAtBeat(8.0, kQuantum) - kGap);
 }
 
 TEST_CASE("A transport stop goes out in the window that holds its time, "
@@ -150,7 +157,7 @@ TEST_CASE("A transport stop goes out in the window that holds its time, "
   ClockScheduler scheduler{timing(5ms)};
   session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
   REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 5.0),
-               MidiMessage::StartAndClock)
+               MidiMessage::Start)
               .size() == 1);
 
   session.setIsPlaying(false, session.timeAtBeat(10.0, kQuantum));
@@ -170,7 +177,7 @@ TEST_CASE("The clocks before a stop inside a window come before it") {
   ClockScheduler scheduler{timing(0us)};
   session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
   REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 7.9),
-               MidiMessage::StartAndClock)
+               MidiMessage::Start)
               .size() == 1);
 
   session.setIsPlaying(false, session.timeAtBeat(8.0, kQuantum));
@@ -245,7 +252,7 @@ TEST_CASE("Finishing while the device plays stops it") {
   ClockScheduler scheduler{timing(0us)};
   session.setIsPlaying(true, session.timeAtBeat(4.0, kQuantum));
   REQUIRE(only(runEveryMillisecond(scheduler, session, 3.0, 5.0),
-               MidiMessage::StartAndClock)
+               MidiMessage::Start)
               .size() == 1);
 
   const auto now = session.timeAtBeat(5.001, kQuantum);

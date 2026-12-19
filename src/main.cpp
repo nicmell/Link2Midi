@@ -21,7 +21,6 @@
 #include <expected>
 #include <format>
 #include <print>
-#include <ranges>
 #include <span>
 #include <stop_token>
 #include <string>
@@ -96,10 +95,8 @@ public:
   }
 
   void send(const MidiEvent &event, const ableton::Link::Clock &clock) const {
-    sendWords(link2midi::statusBytes(event.message) |
-                  std::views::transform(umpWord) |
-                  std::ranges::to<std::vector>(),
-              clock.microsToTicks(event.time));
+    const std::array words{umpWord(link2midi::statusByte(event.message))};
+    sendWords(words, clock.microsToTicks(event.time));
   }
 
 private:

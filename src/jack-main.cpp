@@ -205,11 +205,9 @@ std::optional<JackCycle> ClockPort::cycle(jack_nframes_t frames) const {
 }
 
 void ClockPort::write(void *buffer, std::uint32_t frame, MidiMessage message) {
-  // The bridge -X seq takes one message from each event.
-  for (const std::uint8_t status : link2midi::statusBytes(message)) {
-    if (jack_midi_event_write(buffer, frame, &status, 1) != 0) {
-      m_lost.fetch_add(1, std::memory_order_relaxed);
-    }
+  const std::uint8_t status = link2midi::statusByte(message);
+  if (jack_midi_event_write(buffer, frame, &status, 1) != 0) {
+    m_lost.fetch_add(1, std::memory_order_relaxed);
   }
 }
 
