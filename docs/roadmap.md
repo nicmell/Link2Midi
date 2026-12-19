@@ -65,6 +65,12 @@ The facts of this section come from `src/main.cpp` and `BUILD.md` of `arduino-me
   reads `F8`, `FA`, `FB` and `FC`, and it counts `F8` only after `FA` or `FB`. Each `F8` raises
   the sync jack and clocks the two Game Boys at once, so the Game Boys get each clock with the
   timing of its arrival. After 400 ms with no `F8`, the metronome stops.
+- Display. In IN mode, the display shows the tempo of each quarter note, which ends at every 24th
+  `F8`: 60,000,000 divided by its length in µs, rounded down. A quarter note of 500 ms and 1 µs
+  shows 119. The first quarter note after `FA` or `FB` begins at that message, so it holds 23
+  intervals of the clock. At 120 BPM, with the 2 ms of link2midi from `FA` to the first `F8`, the
+  display shows 124 for that beat. While the metronome is stopped, the display shows `---`. The
+  red LED blinks at the tempo of the display, in a phase of its own.
 - Thru. In IN mode, the metronome sends each `F8`, `FA`, `FB` and `FC` that it receives out of its
   MIDI OUT.
 - OUT mode. The pot sets the tempo from 10 to 255 BPM, and the pause button starts and stops. The

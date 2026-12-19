@@ -169,6 +169,34 @@ The quantum of the script must equal `--quantum`. Its `~startLead` must equal th
 link2midi. The test `link2midi and the sclang scripts start on the same bar line` checks this.
 [docs/implementation.md](docs/implementation.md#supercollider) explains why.
 
+[examples/tempo.scd](examples/tempo.scd) joins the session in the same way, with a click on every
+beat and a higher click on the bar line. It prints the peers, the tempo, and each start and stop
+of the transport. Run its block in the SuperCollider IDE, then call its functions there:
+
+| Function | Effect |
+|---|---|
+| `~bpm.(140)` | Sets the tempo of the session. Link keeps it from 20 to 999 BPM. |
+| `~nudge.(1)` or `~nudge.(-1)` | Raises or lowers the tempo by 1 BPM. |
+| `~end.()` | Stops the click and leaves the session. Cmd+. does the same. |
+
+A `LinkClock` of sclang 3.14 gets the start and the stop of the transport, but it cannot start or
+stop it. Press Enter in link2midi or link2midi-jack for that. Each change of tempo from sclang
+prints twice, because `TempoClock.tempo_` and the callback of Link both report it.
+
+To see the tempo on the metronome, put the metronome in IN mode, and run link2midi-jack on the Pi
+with the USB-MIDI adapter as its destination. On the Pi, the `linux-release` preset builds
+link2midi-jack into `build-linux-release/`. In the folder of the repository, run:
+
+```sh
+./build-linux-release/link2midi-jack --dest USB-MIDI --offset-ms 43
+```
+
+`--offset-ms 43` makes up for the two periods of 1024 frames at 48 kHz that `-X seq` adds to each
+message ([implementation.md](docs/implementation.md#the-midi-bridges-of-jack)). link2midi-jack
+prints `peers: 1` when sclang joins, if the network lets the multicast of Link through. While the
+transport plays, the display shows the tempo of each beat. While it is stopped, the display shows
+`---`. [roadmap.md](docs/roadmap.md#the-metronome) states how the display measures the tempo.
+
 ## Measure
 
 `clockprobe` is a third Link peer. It creates the virtual MIDI destination "Link Probe", and
@@ -292,7 +320,7 @@ each setting. These settings are this project's own:
 | `src/` | `ClockScheduler`, `ClockTiming` and `Window` in `clock-scheduler.*`, `Options` in `options.*`, the commands on stdin and the start of the session in `session.*`, and the frames of a cycle of JACK in `jack-cycle.*`. `main.cpp` is link2midi, with CoreMIDI and the clock thread. `jack-main.cpp` is link2midi-jack, with the client of JACK. |
 | `tests/` | `link2midi-tests`, with Catch. `allocation-count.*` counts the allocations of a thread. |
 | `tools/` | `clockprobe.cpp` and `linkclock-test.scd`, the measuring tools. |
-| `examples/` | `sync.scd`, sclang in the session of link2midi. |
+| `examples/` | `sync.scd`, sclang in the session of link2midi, and `tempo.scd`, which also sets its tempo. |
 | `external/link` | The Link submodule at the tag `Link-4.1.1`. |
 | `vm/` | `lima.yaml`, the Lima VM of Debian 13 with JACK and the ALSA sequencer. |
 
